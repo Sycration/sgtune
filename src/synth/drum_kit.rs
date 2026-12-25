@@ -1,5 +1,7 @@
 //! Analog Drum Kit: a synthesized drum machine with twelve pads. Every pad is one monophonic voice.
 
+use std::collections::BTreeMap;
+
 use super::{Info, Pad, Synth};
 use crate::dsp::{OnePole, Rng, Svf, SvfK, blep, sin1, tanh, wrap};
 use crate::params::{Curve::*, Defs, Smooth, Unit, p, pct, secs};
@@ -24,8 +26,16 @@ const PARAMS: Defs = &[
     p("Toms", "Tune", 0.5, 2.0, 1.0, Exp, Unit::None),
     secs("Toms", "Decay", 0.08, 1.2, 0.32),
     pct("Toms", "Level", 0.7),
-    secs("Perc", "Decay", 0.02, 0.8, 0.14),
-    pct("Perc", "Level", 0.55),
+    p("Rim", "Tune", 400.0, 1600.0, 820.0, Exp, Unit::Hz),
+    secs("Rim", "Decay", 0.008, 0.4, 0.14 * 0.35),
+    pct("Rim", "Level", 0.55),
+    p("Shaker", "Tone", 2500.0, 12000.0, 6500.0, Exp, Unit::Hz),
+    secs("Shaker", "Decay", 0.015, 0.8, 0.14 * 0.8),
+    pct("Shaker", "Level", 0.55),
+    p("Bell", "Tune", 250.0, 1250.0, 562.0, Exp, Unit::Hz),
+    secs("Bell", "Decay", 0.04, 2.0, 0.14 * 2.2),
+    pct("Bell", "Level", 0.55),
+    p("Crash", "Tone", 1500.0, 9000.0, 3800.0, Exp, Unit::Hz),
     secs("Crash", "Decay", 0.3, 5.0, 1.8),
     pct("Crash", "Level", 0.5),
     pct("Bus", "Drive", 0.15),
@@ -54,7 +64,8 @@ pub static INFO: Info = Info {
         ("Pocket Toy", &[
             ("kick.tune", 72.0), ("kick.decay", 0.13), ("kick.punch", 0.9), ("snare.tune", 290.0),
             ("snare.decay", 0.08), ("toms.tune", 1.7), ("toms.decay", 0.14), ("hats.closed", 0.02),
-            ("hats.tone", 0.9), ("perc.decay", 0.06),
+            ("hats.tone", 0.9), ("rim.decay", 0.06 * 0.35),
+            ("shaker.decay", 0.06 * 0.8), ("bell.decay", 0.06 * 2.2),
         ]),
     ],
     pads: &[
@@ -75,6 +86,17 @@ pub static INFO: Info = Info {
     graphs: crate::graphs::drum_kit::GRAPHS,
     make: |sr| Box::new(DrumKit::new(sr)),
 };
+
+/// Converts stored values in which one decay and one level were shared by the rim, shaker and bell.
+pub fn upgrade(v: &mut BTreeMap<String, f32>) {
+    for (pad, scale) in [("rim", 0.35), ("shaker", 0.8), ("bell", 2.2)] {
+        for (name, scale) in [("decay", scale), ("level", 1.0)] {
+            if let Some(x) = v.get(&format!("perc.{name}")).copied() {
+                v.entry(format!("{pad}.{name}")).or_insert(x * scale);
+            }
+        }
+    }
+}
 
 const KICK: usize = 0;
 const RIM: usize = 1;
@@ -234,23 +256,23 @@ impl Synth for DrumKit {
                             (s * d.env * 2.6, if i == HAT { v[13] } else { v[14] }, v[15])
                         }
                         SHAKER => {
-                            let k = SvfK::new(6500.0, 0.4, sr);
+                            let k = SvfK::new(v[22], 0.4, sr);
                             let rise = (t * 60.0).min(1.0);
-                            (self.shaker_f.run(n, &k).1 * d.env * rise * 1.4, v[19] * 0.8, v[20])
+                            (self.shaker_f.run(n, &k).1 * d.env * rise * 1.4, v[23], v[24])
                         }
                         RIM => {
-                            let s = tone(0, 1720.0) * 0.6 + tone(1, 820.0) + n * 0.4 * (-t * 700.0).exp();
-                            (s * d.env * 0.8, v[19] * 0.35, v[20])
+                            let s = tone(0, v[19] * 1720.0 / 820.0) * 0.6 + tone(1, v[19]) + n * 0.4 * (-t * 700.0).exp();
+                            (s * d.env * 0.8, v[20], v[21])
                         }
                         BELL => {
-                            let s = tanh(tone(0, 562.0) * 3.0) + tanh(tone(1, 845.0) * 3.0);
-                            let k = SvfK::new(1100.0, 0.3, sr);
-                            (self.bell_f.run(s, &k).1 * d.env * 0.8, v[19] * 2.2, v[20])
+                            let s = tanh(tone(0, v[25]) * 3.0) + tanh(tone(1, v[25] * 845.0 / 562.0) * 3.0);
+                            let k = SvfK::new(v[25] * 1100.0 / 562.0, 0.3, sr);
+                            (self.bell_f.run(s, &k).1 * d.env * 0.8, v[26], v[27])
                         }
                         CRASH => {
-                            let k = SvfK::new(3800.0, 0.05, sr);
+                            let k = SvfK::new(v[28], 0.05, sr);
                             let s = self.crash_f.run(metal * 0.5 + n * 0.5, &k).2;
-                            (s * d.env, v[21], v[22])
+                            (s * d.env, v[29], v[30])
                         }
                         _ => {
                             let hz = [82.0, 118.0, 165.0][i - TOM] * v[16];
@@ -272,8 +294,8 @@ impl Synth for DrumKit {
                 x += s * (1.0 - PAN[i].max(0.0));
                 y += s * (1.0 + PAN[i].min(0.0));
             }
-            let g = 1.0 + v[23] * v[23] * 9.0;
-            let back = 0.85 / (1.0 + v[23] * 1.6);
+            let g = 1.0 + v[31] * v[31] * 9.0;
+            let back = 0.85 / (1.0 + v[31] * 1.6);
             let k = OnePole::coef(12.0, sr);
             *l = self.dc[0].hp(tanh(x * g * 1.3) * back, k);
             *r = self.dc[1].hp(tanh(y * g * 1.3) * back, k);

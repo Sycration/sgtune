@@ -269,9 +269,12 @@ impl From<Patch> for PatchFile {
 
 impl TryFrom<PatchFile> for Patch {
     type Error = String;
-    fn try_from(f: PatchFile) -> Result<Self, String> {
+    fn try_from(mut f: PatchFile) -> Result<Self, String> {
         let kind = Kind::ALL.into_iter().find(|k| k.info().name == f.synth);
         let kind = kind.ok_or_else(|| format!("unknown instrument \"{}\"", f.synth))?;
+        if kind == Kind::DrumKit {
+            drum_kit::upgrade(&mut f.params);
+        }
         Ok(Self { kind, values: params::from_map(kind.info().params, &f.params) })
     }
 }
@@ -444,6 +447,15 @@ mod conformance {
                 f(&format!("{}/{name}", k.info().name), &patch);
             }
         }
+    }
+
+    #[test]
+    fn shared_percussion_values_of_older_songs_are_kept() {
+        let song = r#"{"synth":"Analog Drum Kit","params":{"perc.decay":0.2,"perc.level":0.3}}"#;
+        let p: Patch = serde_json::from_str(song).unwrap();
+        let get = |id: &str| params::to_map(p.kind.info().params, &p.values)[id];
+        assert!((get("rim.decay") - 0.07).abs() < 1e-5 && (get("bell.decay") - 0.44).abs() < 1e-5);
+        assert!((get("shaker.level") - 0.3).abs() < 1e-5);
     }
 
     #[test]

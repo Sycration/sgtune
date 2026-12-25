@@ -9,6 +9,8 @@ const T0: f32 = 0.003;
 const T1: f32 = 8.0;
 /// The natural logarithm of `T1 / T0`.
 const AXIS: f32 = 7.8;
+/// The natural logarithm of the range of the frequency axis, 20 Hz to 20 kHz.
+const HZ_AXIS: f32 = 6.908;
 
 /// The time at a position of the axis, and the position of a time.
 fn time(x: f32) -> f32 {
@@ -74,8 +76,28 @@ pub const GRAPHS: &[Graph] = &[
         Handle::new(None, Some("Tune"), |v| (0.95, tom_pitch(v, 0.95))).span(1.0, 0.44),
     ]),
     decay!("Toms", "Decay", 0.08, 1.2, "Level"),
-    decay!("Perc", "Decay", 0.02, 0.8, "Level"),
+    decay!("Rim", "Decay", 0.008, 0.4, "Level"),
+    Graph::new("Rim", rim_spectrum, &[
+        Handle::new(Some("Tune"), None, |v| (hz_pos(v.get("Tune")), 0.85)).span(ln(4.0) / HZ_AXIS, 1.0),
+    ])
+    .look(Look::Area),
+    decay!("Shaker", "Decay", 0.015, 0.8, "Level"),
+    Graph::new("Shaker", shaker_band, &[
+        Handle::new(Some("Tone"), None, |v| (hz_pos(v.get("Tone")), 0.85)).span(ln(4.8) / HZ_AXIS, 1.0),
+    ])
+    .look(Look::Area),
+    decay!("Bell", "Decay", 0.04, 2.0, "Level"),
+    Graph::new("Bell", bell_spectrum, &[
+        Handle::new(Some("Tune"), None, |v| (hz_pos(v.get("Tune")), bell_spectrum(v, hz_pos(v.get("Tune")))))
+            .span(ln(5.0) / HZ_AXIS, 1.0),
+    ])
+    .look(Look::Area),
     decay!("Crash", "Decay", 0.3, 5.0, "Level"),
+    Graph::new("Crash", crash_band, &[
+        Handle::new(Some("Tone"), None, |v| (hz_pos(v.get("Tone")), crash_band(v, hz_pos(v.get("Tone")))))
+            .span(ln(6.0) / HZ_AXIS, 1.0),
+    ])
+    .look(Look::Area),
     Graph::new("Bus", bus_transfer, &[
         Handle::new(None, Some("Drive"), |v| (0.55, bus_transfer(v, 0.55))).span(1.0, 0.1),
     ]),
@@ -124,6 +146,31 @@ fn clap_envelope(v: &View, x: f32) -> f32 {
 fn clap_band(v: &View, x: f32) -> f32 {
     let centre = 800.0 + 1600.0 * v.get("Tone");
     gain_pos(filter_gain(Pass::Band, centre, 0.45, hz_at(x)), 0.85, 36.0)
+}
+
+/// The two partials of the rim.
+fn rim_spectrum(v: &View, x: f32) -> f32 {
+    let tune = v.get("Tune");
+    0.85 * (peak(x, hz_pos(tune)) + 0.6 * peak(x, hz_pos(tune * 1720.0 / 820.0))).min(1.0)
+}
+
+/// The band-pass of the noise of the shaker.
+fn shaker_band(v: &View, x: f32) -> f32 {
+    gain_pos(filter_gain(Pass::Band, v.get("Tone"), 0.4, hz_at(x)), 0.85, 36.0)
+}
+
+/// The partials of the two overdriven oscillators of the bell, with their third harmonics,
+/// behind the band-pass that follows the tuning.
+fn bell_spectrum(v: &View, x: f32) -> f32 {
+    let tune = v.get("Tune");
+    let line = |hz: f32, a: f32| a * peak(x, hz_pos(hz)) * filter_gain(Pass::Band, tune * 1100.0 / 562.0, 0.3, hz);
+    let high = tune * 845.0 / 562.0;
+    (line(tune, 1.0) + line(high, 1.0) + line(tune * 3.0, 0.3) + line(high * 3.0, 0.3)).min(1.0)
+}
+
+/// The high-pass of the crash.
+fn crash_band(v: &View, x: f32) -> f32 {
+    gain_pos(filter_gain(Pass::High, v.get("Tone"), 0.05, hz_at(x)), 0.85, 36.0)
 }
 
 /// The output of the drum bus for an input from -1 to 1, with the compensation of the level.
