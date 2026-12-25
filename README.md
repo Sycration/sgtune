@@ -100,5 +100,8 @@ sgtune --devices
 ## Building
 
 On Linux the ALSA headers are needed (`alsa-lib-devel` or `libasound2-dev`), and at run time the
-system's `libasound.so.2`. Release archives are made with `scripts/release.py <target>`, which
-removes build paths and timestamps and fails if any are left.
+system's `libasound.so.2`.
+
+`scripts/release.py` builds the release archives for Linux, Windows, macOS and Android, each for
+x64 and ARM, on one Linux machine. The tools for it are listed at the top of the script. Build
+paths and timestamps are removed, and the script fails if any paths are left.
