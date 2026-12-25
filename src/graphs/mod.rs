@@ -1,0 +1,33 @@
+//! The graphs of the devices, one file for each. See [`crate::graph`].
+
+pub mod acid_bass;
+pub mod blown_pipe;
+pub mod chip;
+pub mod chorus;
+pub mod compressor;
+pub mod crusher;
+pub mod delay;
+pub mod drive;
+pub mod drum_kit;
+pub mod eq;
+pub mod fm4;
+pub mod formant;
+pub mod gate;
+pub mod granular;
+pub mod modal;
+pub mod multiband;
+pub mod phase_distortion;
+pub mod phaser;
+pub mod pitch_shifter;
+pub mod plucked_string;
+pub mod reverb;
+pub mod ring_mod;
+pub mod shimmer;
+pub mod stereo_width;
+pub mod string_machine;
+pub mod subtractive;
+pub mod sweep_filter;
+pub mod tape_echo;
+pub mod tonewheel_organ;
+pub mod tremolo;
+pub mod wavetable;

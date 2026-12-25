@@ -1,0 +1,167 @@
+//! Audio output through cpal. Without a usable device the engine is run against a timer, so
+//! that editing and playback display still work.
+
+use crate::engine::{Engine, Link, pair};
+use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use cpal::{BufferSize, ErrorKind, FromSample, SampleFormat, SizedSample, StreamConfig, SupportedBufferSize};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::time::{Duration, Instant};
+
+#[derive(Clone, Default)]
+pub struct Options {
+    /// Part of a device name; the default device is used when it is not set.
+    pub device: Option<String>,
+    pub buffer: Option<u32>,
+    pub silent: bool,
+}
+
+enum Out {
+    Stream(#[allow(dead_code)] cpal::Stream),
+    Timer(Arc<AtomicBool>),
+}
+
+pub struct Audio {
+    _out: Out,
+    pub link: Link,
+    pub sr: f32,
+    pub name: String,
+    /// Why there is no sound, if there is none.
+    pub problem: Option<String>,
+}
+
+impl Drop for Audio {
+    fn drop(&mut self) {
+        if let Out::Timer(stop) = &self._out {
+            stop.store(true, Relaxed);
+        }
+    }
+}
+
+pub fn devices() -> Vec<String> {
+    let list = cpal::default_host().output_devices();
+    list.map(|l| l.filter_map(|d| Some(d.description().ok()?.name().to_string())).collect())
+        .unwrap_or_default()
+}
+
+pub fn open(opt: &Options) -> Audio {
+    if opt.silent {
+        return timer(None);
+    }
+    // Some Android environments have no Java context, which is reported by cpal with a panic.
+    match std::panic::catch_unwind(|| stream(opt)) {
+        Ok(Ok(a)) => a,
+        Ok(Err(e)) => timer(Some(e)),
+        Err(_) => timer(Some("the audio system could not be started".into())),
+    }
+}
+
+fn timer(problem: Option<String>) -> Audio {
+    let sr = 48000.0;
+    let (mut engine, link) = pair(sr);
+    let stop = Arc::new(AtomicBool::new(false));
+    let flag = stop.clone();
+    std::thread::spawn(move || {
+        let mut buf = [0.0f32; 960];
+        let mut due = Instant::now();
+        while !flag.load(Relaxed) {
+            engine.process(&mut buf, 2, |x| x);
+            due += Duration::from_millis(10);
+            std::thread::sleep(due.saturating_duration_since(Instant::now()));
+        }
+    });
+    Audio { _out: Out::Timer(stop), link, sr, name: "no output".into(), problem }
+}
+
+fn stream(opt: &Options) -> Result<Audio, String> {
+    let host = cpal::default_host();
+    let device = match &opt.device {
+        Some(want) => {
+            let want = want.to_lowercase();
+            let mut all = host.output_devices().map_err(|e| e.to_string())?;
+            all.find(|d| d.description().is_ok_and(|d| d.name().to_lowercase().contains(&want)))
+                .ok_or(format!("no output device matches \"{want}\""))?
+        }
+        None => host.default_output_device().ok_or("no output device")?,
+    };
+    let name = device.description().map(|d| d.name().to_string()).unwrap_or_default();
+    let supported = device.default_output_config().map_err(|e| e.to_string())?;
+    let format = supported.sample_format();
+    let mut size = opt.buffer.unwrap_or(512);
+    if let SupportedBufferSize::Range { min, max } = *supported.buffer_size() {
+        size = size.clamp(min, max.max(min));
+    }
+    let mut config: StreamConfig = supported.into();
+    let mut last = String::new();
+    for buffer in [BufferSize::Fixed(size), BufferSize::Default] {
+        config.buffer_size = buffer;
+        let sr = config.sample_rate as f32;
+        let (engine, link) = pair(sr);
+        let built = match format {
+            SampleFormat::F32 => start::<f32>(&device, config, engine),
+            SampleFormat::F64 => start::<f64>(&device, config, engine),
+            SampleFormat::I16 => start::<i16>(&device, config, engine),
+            SampleFormat::U16 => start::<u16>(&device, config, engine),
+            SampleFormat::I24 => start::<cpal::I24>(&device, config, engine),
+            SampleFormat::I32 => start::<i32>(&device, config, engine),
+            SampleFormat::U8 => start::<u8>(&device, config, engine),
+            other => return Err(format!("the sample format {other} is not supported")),
+        };
+        match built {
+            Ok(s) => return Ok(Audio { _out: Out::Stream(s), link, sr, name, problem: None }),
+            Err(e) => last = e.to_string(),
+        }
+    }
+    Err(last)
+}
+
+fn start<T>(device: &cpal::Device, config: StreamConfig, mut engine: Engine) -> Result<cpal::Stream, cpal::Error>
+where
+    T: SizedSample + FromSample<f32> + Send + 'static,
+{
+    let channels = config.channels as usize;
+    let sr = config.sample_rate as f32;
+    let shared = engine.shared.clone();
+    let on_error = engine.shared.clone();
+    let stream = device.build_output_stream(
+        config,
+        move |out: &mut [T], info: &cpal::OutputCallbackInfo| {
+            let begin = Instant::now();
+            flush_denormals();
+            engine.process(out, channels, T::from_sample);
+            let budget = (out.len() / channels.max(1)) as f32 / sr;
+            shared.set_load(begin.elapsed().as_secs_f32() / budget.max(1e-6));
+            let ts = info.timestamp();
+            let wait = ts.playback.saturating_duration_since(ts.callback);
+            shared.latency_us.store(wait.as_micros().min(500_000) as u32, Relaxed);
+        },
+        move |e| match e.kind() {
+            ErrorKind::Xrun => {
+                on_error.xruns.fetch_add(1, Relaxed);
+            }
+            ErrorKind::DeviceChanged | ErrorKind::RealtimeDenied => {}
+            _ => on_error.lost.store(true, Relaxed),
+        },
+        None,
+    )?;
+    stream.play()?;
+    Ok(stream)
+}
+
+/// Decaying tails otherwise reach subnormal numbers, which are slow on many processors.
+fn flush_denormals() {
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        let mut csr: u32 = 0;
+        std::arch::asm!("stmxcsr [{}]", in(reg) &mut csr);
+        csr |= 0x8040;
+        std::arch::asm!("ldmxcsr [{}]", in(reg) &csr);
+    }
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        let mut fpcr: u64;
+        std::arch::asm!("mrs {}, fpcr", out(reg) fpcr);
+        fpcr |= 1 << 24;
+        std::arch::asm!("msr fpcr, {}", in(reg) fpcr);
+    }
+}

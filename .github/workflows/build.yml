@@ -1,0 +1,63 @@
+name: build
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y libasound2-dev
+      - run: rustup update stable && rustup default stable
+      - run: cargo test --locked
+
+  # AlmaLinux 8 has glibc 2.28, so the result also runs on older distributions.
+  linux:
+    strategy:
+      matrix:
+        include:
+          - { arch: x86_64, runner: ubuntu-latest }
+          - { arch: aarch64, runner: ubuntu-24.04-arm }
+    runs-on: ${{ matrix.runner }}
+    container: quay.io/pypa/manylinux_2_28_${{ matrix.arch }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: dnf install -y alsa-lib-devel
+      - run: curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal && echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - run: python3 scripts/release.py ${{ matrix.arch }}-unknown-linux-gnu
+      - uses: actions/upload-artifact@v4
+        with: { name: "${{ matrix.arch }}-linux", path: dist }
+
+  desktop:
+    strategy:
+      matrix:
+        include:
+          - { target: x86_64-pc-windows-msvc, runner: windows-latest }
+          - { target: aarch64-pc-windows-msvc, runner: windows-latest }
+          - { target: x86_64-apple-darwin, runner: macos-latest }
+          - { target: aarch64-apple-darwin, runner: macos-latest }
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup update stable && rustup default stable && rustup target add ${{ matrix.target }}
+      - run: python3 scripts/release.py ${{ matrix.target }}
+      - uses: actions/upload-artifact@v4
+        with: { name: "${{ matrix.target }}", path: dist }
+
+  android:
+    strategy:
+      matrix:
+        target: [aarch64-linux-android, x86_64-linux-android]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup update stable && rustup default stable && rustup target add ${{ matrix.target }}
+      - run: cargo install cargo-ndk --locked
+      - run: ANDROID_NDK_HOME="$ANDROID_NDK_LATEST_HOME" python3 scripts/release.py ${{ matrix.target }} --ndk
+      - uses: actions/upload-artifact@v4
+        with: { name: "${{ matrix.target }}", path: dist }
