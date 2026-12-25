@@ -105,3 +105,7 @@ system's `libasound.so.2`.
 `scripts/release.py` builds the release archives for Linux, Windows, macOS and Android, each for
 x64 and ARM, on one Linux machine. The tools for it are listed at the top of the script. Build
 paths and timestamps are removed, and the script fails if any paths are left.
+
+## License
+
+GPL-3.0-or-later. See [LICENSE](LICENSE).

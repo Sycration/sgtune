@@ -96,7 +96,8 @@ def release(target):
     path = out / f"sgtune-{target}.tar.gz"
     raw = io.BytesIO()
     with tarfile.open(fileobj=raw, mode="w", format=tarfile.USTAR_FORMAT) as tar:
-        for name, content, mode in [(exe, data, 0o755), ("README.md", (ROOT / "README.md").read_bytes(), 0o644)]:
+        texts = [(name, (ROOT / name).read_bytes(), 0o644) for name in ("README.md", "LICENSE")]
+        for name, content, mode in [(exe, data, 0o755), *texts]:
             info = tarfile.TarInfo(f"sgtune/{name}")
             info.size, info.mode, info.mtime = len(content), mode, 0
             tar.addfile(info, io.BytesIO(content))
