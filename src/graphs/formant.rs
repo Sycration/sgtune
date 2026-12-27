@@ -1,8 +1,8 @@
 //! The response of the five formants, the course of the vowel over time and the envelope of the
 //! Formant Vocal Synth.
 
-use crate::adsr_graph;
-use crate::graph::{Graph, Handle, Look, View, gain_pos};
+use crate::{adsr_graph, lfo_graph};
+use crate::graph::{Graph, Handle, Look, View, gain_pos, sine};
 
 /// The pitch of the drawing, middle C, where the first formant is raised above the fundamental.
 const REF_HZ: f32 = 261.63;
@@ -99,8 +99,16 @@ pub const GRAPHS: &[Graph] = &[
             (x, vowel_course(v, x))
         })
         .span(1.0, 1.0),
-    ]),
-    adsr_graph!("Envelope", "Attack", "Decay", "Sustain", "Release"),
+    ])
+    .now(|v, l, line| {
+        if let Some(t) = l.get(1) {
+            // At the end of the picture, the last cycles of the LFO are passed again.
+            let turns = if v.get("LFO Amt") > 0.0 { ((t - TIME) * v.get("LFO Rate") + 1.0).floor().max(0.0) } else { 0.0 };
+            line(((t - turns / v.get("LFO Rate")).max(0.0) / TIME).sqrt().min(1.0));
+        }
+    }),
+    adsr_graph!("Envelope", 0, "Attack", "Decay", "Sustain", "Release"),
+    lfo_graph!("Vibrato", 2, "Rate", |v: &View| v.norm("Depth"), ["Depth"], sine),
 ];
 
 /// The position of a formant peak.

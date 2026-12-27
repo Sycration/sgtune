@@ -14,7 +14,8 @@ pub const GRAPHS: &[Graph] = &[
         Handle::new(Some("filter.cutoff"), Some("filter.reso"), |v| (hz_pos(v.get("filter.cutoff")), 0.5 + 0.4 * v.get("filter.reso")))
             .span(0.867, 0.4),
     ])
-    .look(Look::Area),
+    .look(Look::Area)
+    .now(|_, l, line| l.get(1).into_iter().for_each(|hz| line(hz_pos(hz)))),
     Graph::new("", sweep, &[
         // The maximum of the first cycle. The span of the rate is the slope at 0.5 Hz, and
         // the position is the reciprocal of the rate. Four octaves of ln(1000) at full depth.
@@ -24,7 +25,8 @@ pub const GRAPHS: &[Graph] = &[
         })
         .span(-0.75, 0.4013),
         Handle::new(None, Some("filter.cutoff"), |v| (middle(v) / (rate(v) * AXIS), hz_pos(v.get("filter.cutoff")))).span(1.0, 0.867),
-    ]),
+    ])
+    .now(|v, l, line| l.cycle(0, rate(v) * AXIS).into_iter().for_each(line)),
 ];
 
 /// The gain of one or two stages of the state-variable filter at the cutoff. The resonance

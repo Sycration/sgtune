@@ -261,21 +261,25 @@ pub fn demo() -> Song {
     s.swing = 0.12;
     s.vibe = 1;
     s.loop_end = 24 * 1920;
-    s.sends[1] = s.sends[1].clone().with("room.decay", 2.8);
-    let add = |s: &mut Song, kind, preset, name: &str, set: &[(usize, f32)]| {
+    s.buses[1].fx[0] = s.buses[1].fx[0].clone().with("room.decay", 2.8);
+    let add = |s: &mut Song, kind, preset, name: &str, set: &[(usize, f32)], sends: [f32; 2]| {
         let i = s.add_track(kind, preset);
         s.tracks[i].name = name.into();
         for (p, v) in set {
             s.tracks[i].mix[*p] = *v;
         }
+        for (k, v) in sends.into_iter().enumerate() {
+            let to = s.buses[k].id;
+            s.tracks[i].route.set_level(to, v);
+        }
         i
     };
-    let drums = add(&mut s, Kind::DrumKit, 2, "Drums", &[(mix::LEVEL, -4.0)]);
-    let bass = add(&mut s, Kind::Subtractive, 0, "Bass", &[(mix::LEVEL, -5.0), (mix::DUCK, 0.55), (mix::REVERB, 0.0)]);
-    let pad = add(&mut s, Kind::Subtractive, 2, "Pad", &[(mix::LEVEL, -8.0), (mix::DUCK, 0.6), (mix::REVERB, 0.5)]);
-    let keys = add(&mut s, Kind::Fm4, 0, "Tines", &[(mix::LEVEL, -8.0), (mix::PAN, -0.2), (mix::DELAY, 0.35), (mix::REVERB, 0.35)]);
-    let pluck = add(&mut s, Kind::PluckedString, 3, "Strings", &[(mix::LEVEL, -6.0), (mix::PAN, 0.3), (mix::DELAY, 0.55), (mix::REVERB, 0.4)]);
-    let lead = add(&mut s, Kind::Subtractive, 1, "Lead", &[(mix::LEVEL, -13.0), (mix::DUCK, 0.25), (mix::DELAY, 0.5), (mix::REVERB, 0.4)]);
+    let drums = add(&mut s, Kind::DrumKit, 2, "Drums", &[(mix::LEVEL, -4.0)], [0.0, 0.03]);
+    let bass = add(&mut s, Kind::Subtractive, 0, "Bass", &[(mix::LEVEL, -5.0), (mix::DUCK, 0.55)], [0.0, 0.0]);
+    let pad = add(&mut s, Kind::Subtractive, 2, "Pad", &[(mix::LEVEL, -8.0), (mix::DUCK, 0.6)], [0.0, 0.5]);
+    let keys = add(&mut s, Kind::Fm4, 0, "Tines", &[(mix::LEVEL, -8.0), (mix::PAN, -0.2)], [0.35, 0.35]);
+    let pluck = add(&mut s, Kind::PluckedString, 3, "Strings", &[(mix::LEVEL, -6.0), (mix::PAN, 0.3)], [0.55, 0.4]);
+    let lead = add(&mut s, Kind::Subtractive, 1, "Lead", &[(mix::LEVEL, -13.0), (mix::DUCK, 0.25)], [0.5, 0.4]);
 
     s.tracks[bass].fx = vec![Slot::new(0, FxKind::Drive, 0).with("drive.gain", 9.0).with("drive.mix", 0.5)];
     s.tracks[pad].fx = vec![Slot::new(0, FxKind::Eq, 1), Slot::new(0, FxKind::Chorus, 0)];

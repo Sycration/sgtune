@@ -23,6 +23,7 @@
 
 use super::{Info, Poly, Synth, Voice};
 use crate::dsp::{Env, EnvRates, Rng, Svf, SvfK, pitch_hz, sin1};
+use crate::live::Report;
 use crate::params::{Curve::*, Defs, Smooth, Unit, choice, p, pct, secs};
 use std::f32::consts::{PI, TAU};
 use std::sync::OnceLock;
@@ -82,7 +83,6 @@ const PARAMS: Defs = &[
 
 pub static INFO: Info = Info {
     name: "Granular Cloud Synth",
-    about: "clouds of synthesized grains",
     params: PARAMS,
     presets: &[
         ("Warm Choir", &[]),
@@ -643,6 +643,13 @@ impl Synth for Granular {
             self.tick = (self.tick + n) % CTRL;
             self.voices(&mut l[at..at + n], &mut r[at..at + n]);
             at += n;
+        }
+    }
+
+    // The envelope.
+    fn live(&self, out: &mut Report) {
+        if let Some(vo) = self.poly.latest() {
+            out[0] = vo.env.at(self.par.now[SUS]);
         }
     }
 }

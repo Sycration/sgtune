@@ -22,10 +22,14 @@ pub enum Unit {
     Pct,
     Hz,
     Sec,
+    /// Metres.
+    Meter,
     Db,
     Semi,
     Cent,
     Pan,
+    /// A MIDI pitch, shown as the name of the note.
+    Pitch,
 }
 
 #[derive(Clone, Copy)]
@@ -131,6 +135,7 @@ impl ParamDef {
             return items[(v as usize).min(items.len() - 1)].to_string();
         }
         match self.unit {
+            Unit::Pitch => crate::music::pitch_name(v as u8),
             Unit::None if self.curve == Curve::Int => format!("{v:.0}"),
             Unit::None => format!("{v:.2}"),
             Unit::Deg => format!("{v:.0}°"),
@@ -142,6 +147,7 @@ impl ParamDef {
             Unit::Sec if v < 0.01 => format!("{:.1}ms", v * 1000.0),
             Unit::Sec if v < 1.0 => format!("{:.0}ms", v * 1000.0),
             Unit::Sec => format!("{v:.2}s"),
+            Unit::Meter => format!("{v:.1}m"),
             Unit::Db if self.min == -60.0 && v <= self.min => "-inf".into(),
             Unit::Db => format!("{v:+.1}"),
             Unit::Semi => format!("{v:+.0}st"),
@@ -209,6 +215,9 @@ pub fn to_map(defs: Defs, v: &[f32]) -> BTreeMap<String, f32> {
 
 /// Missing entries take the default, so files from other versions can be loaded.
 pub fn from_map(defs: Defs, map: &BTreeMap<String, f32>) -> Vec<f32> {
+    for id in map.keys().filter(|k| crate::log::on() && !defs.iter().any(|d| d.id() == **k)) {
+        log!(Song, "read", name = id, error = "unknown parameter");
+    }
     defs.iter().map(|d| d.clamp(map.get(&d.id()).copied().unwrap_or(d.def))).collect()
 }
 

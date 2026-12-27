@@ -1,11 +1,30 @@
 //! The wave of both oscillators, the filter response and the envelopes of the Wavetable Morph
 //! Synth.
 
-use crate::adsr_graph;
+use crate::{adsr_graph, lfo_graph};
 use crate::dsp::{sin1, wrap};
-use crate::graph::{ADSR, Graph, Handle, Look, Pass, View, adsr, filter_gain, gain_pos, hz_at, hz_pos};
+use crate::graph::{ADSR, Graph, Handle, Look, Pass, View, adsr, adsr_pos, filter_gain, gain_pos, hz_at, hz_pos, sine};
 use std::cell::RefCell;
 use std::f32::consts::{PI, TAU};
+
+/// An envelope whose release is that of the amplitude envelope. `$live` is its position in the
+/// report of the synth.
+macro_rules! ads {
+    ($group:literal, $live:literal) => {
+        Graph::new($group, env, &[
+            Handle::new(Some("Attack"), None, |v| (v.norm("Attack") * ADSR[0], 0.94)).span(ADSR[0], 1.0),
+            Handle::new(Some("Decay"), Some("Sustain"), |v| {
+                (v.norm("Attack") * ADSR[0] + v.norm("Decay") * ADSR[1], v.norm("Sustain") * 0.94)
+            })
+            .span(ADSR[1], 0.94),
+        ])
+        .now(|v, l, line| {
+            if let Some(at) = l.get($live) {
+                line(adsr_pos(v.norm("Attack"), v.norm("Decay"), 0.5, at));
+            }
+        })
+    };
+}
 
 pub const GRAPHS: &[Graph] = &[
     Graph::new("Osc A", |v, x| osc(v, x), &[
@@ -23,15 +42,12 @@ pub const GRAPHS: &[Graph] = &[
         Handle::new(Some("Cutoff"), Some("Reso"), |v| (hz_pos(v.get("Cutoff")), 0.25 + 0.65 * v.get("Reso")))
             .span(0.926, 0.65),
     ])
-    .look(Look::Area),
-    Graph::new("Filter env", |v, x| env(v, x), &[
-        Handle::new(Some("Attack"), None, |v| (v.norm("Attack") * ADSR[0], 0.94)).span(ADSR[0], 1.0),
-        Handle::new(Some("Decay"), Some("Sustain"), |v| {
-            (v.norm("Attack") * ADSR[0] + v.norm("Decay") * ADSR[1], v.norm("Sustain") * 0.94)
-        })
-        .span(ADSR[1], 0.94),
-    ]),
-    adsr_graph!("Amp env", "Attack", "Decay", "Sustain", "Release"),
+    .look(Look::Area)
+    .now(|_, l, line| l.get(4).into_iter().for_each(|hz| line(hz_pos(hz)))),
+    ads!("Filter env", 1),
+    ads!("Pos env", 2),
+    lfo_graph!("Pos LFO", 3, "Rate", |v: &View| v.norm("Depth"), ["Depth"], sine),
+    adsr_graph!("Amp env", 0, "Attack", "Decay", "Sustain", "Release"),
 ];
 
 // ---------------------------------------------------------------------------------------------
@@ -317,7 +333,7 @@ fn filter(v: &View, x: f32) -> f32 {
     gain_pos(gain, 0.6, 60.0)
 }
 
-/// The filter envelope. The release is the one of the amplitude envelope, which is not available
+/// The envelope of the filter or the position. The release is the one of the amplitude envelope, which is not available
 /// in this group, so a fixed width is drawn.
 fn env(v: &View, x: f32) -> f32 {
     adsr(v.norm("Attack"), v.norm("Decay"), v.norm("Sustain"), 0.5, x)

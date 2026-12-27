@@ -11,7 +11,8 @@ const PARAMS: Defs = &[
 
 pub static INFO: FxInfo = FxInfo {
     name: "Bit Crusher",
-    about: "old sampler sound",
+    keyed: false,
+    reductions: 0,
     params: PARAMS,
     presets: &[
         ("Twelve Bit", &[("crush.bits", 12.0), ("crush.rate", 26000.0)]),

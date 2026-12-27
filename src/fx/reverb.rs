@@ -19,7 +19,8 @@ const PARAMS: Defs = &[
 
 pub static INFO: FxInfo = FxInfo {
     name: "FDN Reverb",
-    about: "rooms and halls",
+    keyed: false,
+    reductions: 0,
     params: PARAMS,
     presets: &[
         ("Hall", &[]),

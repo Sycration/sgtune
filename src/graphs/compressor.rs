@@ -15,12 +15,14 @@ pub const GRAPHS: &[Graph] = &[Graph::new("", transfer, &[
     .span(0.8, 1.0),
     Handle::new(None, Some("dynamics.ratio"), |v| (1.0, transfer(v, 1.0))).span(1.0, -0.2),
     Handle::new(None, Some("dynamics.makeup"), |v| (0.04, transfer(v, 0.04))).span(1.0, 24.0 / (TOP - LOW)),
-])];
+])
+.act(|v, x| height(out_db(v, LOW * (1.0 - x), false)), |_, l| Some((0.0, 1.0 - l.key() / LOW)))
+.now(|_, l, line| line(1.0 - l.key() / LOW))];
 
 /// The output level in dB for an input level, with the soft knee, makeup gain and mix of the
-/// effect. The attack and release times are not part of a static curve.
-fn out_db(v: &View, level: f32) -> f32 {
-    let slope = 1.0 - 1.0 / v.get("dynamics.ratio");
+/// effect, or without a reduction. The attack and release times are not part of a static curve.
+fn out_db(v: &View, level: f32, reduce: bool) -> f32 {
+    let slope = if reduce { 1.0 - 1.0 / v.get("dynamics.ratio") } else { 0.0 };
     let over = level - v.get("dynamics.threshold");
     let reduction = slope
         * if over <= -3.0 {
@@ -36,5 +38,9 @@ fn out_db(v: &View, level: f32) -> f32 {
 }
 
 fn transfer(v: &View, x: f32) -> f32 {
-    (out_db(v, LOW * (1.0 - x)) - LOW) / (TOP - LOW)
+    height(out_db(v, LOW * (1.0 - x), true))
+}
+
+fn height(level: f32) -> f32 {
+    (level - LOW) / (TOP - LOW)
 }

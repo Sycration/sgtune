@@ -2,6 +2,7 @@
 
 use super::{Info, Mode, Poly, Synth, Voice};
 use crate::dsp::{Env, EnvRates, Rng, Svf, SvfK, osc, pitch_hz, sin1, tanh, wrap};
+use crate::live::Report;
 use crate::params::{Curve::*, Defs, Smooth, Unit, choice, p, pct, secs};
 
 const WAVES: &[&str] = &["Saw", "Pulse", "Tri", "Sine"];
@@ -49,7 +50,6 @@ const PARAMS: Defs = &[
 
 pub static INFO: Info = Info {
     name: "Analog Subtractive",
-    about: "two oscillators, filter, LFO",
     params: PARAMS,
     presets: &[
         ("Round Bass", &[
@@ -115,6 +115,8 @@ struct V {
     fr: [Svf; 2],
     k: SvfK,
     flat: SvfK,
+    /// The present cutoff.
+    hz: f32,
     fresh: bool,
 }
 
@@ -180,6 +182,7 @@ impl Subtractive {
                 fr: Default::default(),
                 k: SvfK::default(),
                 flat: SvfK::default(),
+                hz: 0.0,
                 fresh: true,
             }),
             last_pitch: 60.0,
@@ -253,6 +256,15 @@ impl Synth for Subtractive {
             at += n;
         }
     }
+
+    // The amplitude and the filter envelope, the phase of the LFO, and the cutoff in Hz.
+    fn live(&self, out: &mut Report) {
+        out[2] = self.lfo;
+        if let Some(vo) = self.poly.latest() {
+            let v = &self.par.now;
+            (out[0], out[1], out[3]) = (vo.amp.at(v[24]), vo.filt.at(v[20]), vo.hz);
+        }
+    }
 }
 
 impl Subtractive {
@@ -292,6 +304,7 @@ impl Subtractive {
                     + v[16] * (vo.pitch - 60.0) / 12.0
                     + self.cut_mod;
                 let hz = (v[13] * oct.exp2()).clamp(20.0, 19000.0);
+                vo.hz = hz;
                 vo.k = SvfK::new(hz, v[14], sr);
                 vo.flat = SvfK::new(hz, 0.09, sr);
                 vo.fresh = false;

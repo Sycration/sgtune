@@ -9,9 +9,17 @@
 //! An effect is always placed in a [`Slot`]. There are three kinds of places:
 //!
 //! - the **chain of a track**, after the instrument and before the mixer strip;
-//! - the two **sends**, a delay and a reverb, which receive the `Delay` and `Reverb` amounts of
-//!   all strips. These are ordinary effects with `Mix` at 100%;
+//! - the **chain of a bus**, which receives the signals of tracks and other buses. An effect that
+//!   is shared by means of sends, such as a reverb, has its `Mix` at 100%;
 //! - the **master chain**, which is followed by the master level and the fixed [`limiter`].
+//!
+//! ## Key inputs
+//!
+//! An effect with [`FxInfo::keyed`] can be controlled by the signals of other tracks and buses, as
+//! in sidechain compression. The connection is made by the user and is described in
+//! [`crate::routing`]. The effect only has to read its control signal with [`Ctx::key`], by which
+//! the own input is returned while nothing is connected. An effect that uses the key as a second
+//! signal, such as the carrier of a ring modulator, can test [`Ctx::side`] instead.
 //!
 //! ## Lifecycle
 //!
@@ -43,6 +51,12 @@ pub mod crusher;
 pub mod delay;
 pub mod drive;
 pub mod eq;
+pub mod parametric_eq;
+pub mod peak_limiter;
+pub mod room_reverb;
+pub mod scope;
+pub mod spectrum;
+pub mod vocoder;
 pub mod limiter;
 pub mod reverb;
 pub mod tremolo;
@@ -57,6 +71,7 @@ pub mod pitch_shifter;
 pub mod shimmer;
 
 use crate::graph::Graph;
+use crate::live::Report;
 use crate::params::{self, Defs, Smooth};
 use crate::synth::Preset;
 use serde::{Deserialize, Serialize};
@@ -64,11 +79,29 @@ use std::collections::BTreeMap;
 
 /// The most effects in one chain.
 pub const MAX_CHAIN: usize = 8;
+/// The most values of [`FxInfo::reductions`].
+pub const MAX_REDUCTIONS: usize = 3;
 
 /// Song state that is passed to every [`Effect::process`] call.
 #[derive(Clone, Copy)]
-pub struct Ctx {
+pub struct Ctx<'a> {
     pub bpm: f32,
+    /// The left and right signal of the key input, with the length of the block, if one is
+    /// connected; the sum if there are several. It is only set for effects with [`FxInfo::keyed`]. See [`Ctx::key`].
+    pub side: Option<(&'a [f32], &'a [f32])>,
+}
+
+impl Ctx<'_> {
+    pub const fn new(bpm: f32) -> Self {
+        Self { bpm, side: None }
+    }
+
+    /// The signal by which the effect is controlled in frame `i` of the block: that of the key
+    /// input, or `own`, the input of the effect, if nothing is connected.
+    #[inline]
+    pub fn key(&self, i: usize, own: (f32, f32)) -> (f32, f32) {
+        self.side.map_or(own, |(l, r)| (l[i], r[i]))
+    }
 }
 
 /// A stereo processor in a chain. See the [module documentation](self) for the rules.
@@ -90,6 +123,12 @@ pub trait Effect: Send {
     /// The call is made on the audio thread after a bypass, so that an old tail is not heard when
     /// the effect is switched on again. Parameters are kept.
     fn reset(&mut self);
+
+    /// Writes what is shown in the graphs, such as the phase of an LFO. See [`crate::live`].
+    ///
+    /// The first [`FxInfo::reductions`] values are the present gain reductions in dB, from 0 up.
+    /// The other positions are free. The call is made after a block while the effect is shown.
+    fn live(&self, _out: &mut Report) {}
 }
 
 /// The static description of an effect.
@@ -98,8 +137,11 @@ pub struct FxInfo {
     ///
     /// The name is descriptive, for example "Ping-Pong Delay" or "3-Band EQ".
     pub name: &'static str,
-    /// A few words shown in the effect picker.
-    pub about: &'static str,
+    /// Whether the effect has a key input (sidechain), read with [`Ctx::key`].
+    pub keyed: bool,
+    /// The number of gain reductions, one per band, that are reported by [`Effect::live`]. With
+    /// at least one, meters are shown beside the parameters.
+    pub reductions: usize,
     /// The parameter table. The conventions are those of
     /// [`synth::Info::params`](crate::synth::Info::params).
     pub params: Defs,
@@ -115,7 +157,9 @@ pub struct FxInfo {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum FxKind {
     Eq,
+    ParametricEq,
     Compressor,
+    PeakLimiter,
     Drive,
     Crusher,
     Chorus,
@@ -123,6 +167,7 @@ pub enum FxKind {
     Reverb,
     Tremolo,
     RingMod,
+    Vocoder,
     StereoWidth,
     Gate,
     SweepFilter,
@@ -131,12 +176,17 @@ pub enum FxKind {
     TapeEcho,
     PitchShifter,
     Shimmer,
+    RoomReverb,
+    Scope,
+    Spectrum,
 }
 
 impl FxKind {
-    pub const ALL: [FxKind; 17] = [
+    pub const ALL: [FxKind; 23] = [
         FxKind::Eq,
+        FxKind::ParametricEq,
         FxKind::Compressor,
+        FxKind::PeakLimiter,
         FxKind::Drive,
         FxKind::Crusher,
         FxKind::Chorus,
@@ -144,6 +194,7 @@ impl FxKind {
         FxKind::Reverb,
         FxKind::Tremolo,
         FxKind::RingMod,
+        FxKind::Vocoder,
         FxKind::StereoWidth,
         FxKind::Gate,
         FxKind::SweepFilter,
@@ -152,11 +203,16 @@ impl FxKind {
         FxKind::TapeEcho,
         FxKind::PitchShifter,
         FxKind::Shimmer,
+        FxKind::RoomReverb,
+        FxKind::Scope,
+        FxKind::Spectrum,
     ];
 
     pub fn info(self) -> &'static FxInfo {
         match self {
             FxKind::Eq => &eq::INFO,
+            FxKind::ParametricEq => &parametric_eq::INFO,
+            FxKind::PeakLimiter => &peak_limiter::INFO,
             FxKind::Compressor => &compressor::INFO,
             FxKind::Drive => &drive::INFO,
             FxKind::Crusher => &crusher::INFO,
@@ -164,6 +220,7 @@ impl FxKind {
             FxKind::Delay => &delay::INFO,
             FxKind::Reverb => &reverb::INFO,
             FxKind::Tremolo => &tremolo::INFO,
+            FxKind::Vocoder => &vocoder::INFO,
             FxKind::RingMod => &ring_mod::INFO,
             FxKind::StereoWidth => &stereo_width::INFO,
             FxKind::Gate => &gate::INFO,
@@ -173,6 +230,9 @@ impl FxKind {
             FxKind::TapeEcho => &tape_echo::INFO,
             FxKind::PitchShifter => &pitch_shifter::INFO,
             FxKind::Shimmer => &shimmer::INFO,
+            FxKind::RoomReverb => &room_reverb::INFO,
+            FxKind::Scope => &scope::INFO,
+            FxKind::Spectrum => &spectrum::INFO,
         }
     }
 }
@@ -185,6 +245,8 @@ pub struct Slot {
     pub id: u32,
     pub kind: FxKind,
     pub on: bool,
+    /// The tracks and buses that are connected to the key input. See [`crate::routing`].
+    pub keys: Vec<u32>,
     /// One value per entry of [`FxInfo::params`].
     pub values: Vec<f32>,
 }
@@ -194,7 +256,7 @@ impl Slot {
     pub fn new(id: u32, kind: FxKind, i: usize) -> Self {
         let info = kind.info();
         let changes = info.presets[i % info.presets.len()].1;
-        Self { id, kind, on: true, values: params::with_changes(info.params, changes) }
+        Self { id, kind, on: true, keys: vec![], values: params::with_changes(info.params, changes) }
     }
 
     /// The same slot with one parameter set, by id. Unknown ids are ignored.
@@ -219,13 +281,18 @@ impl Slot {
 struct SlotFile {
     effect: String,
     on: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    keys: Vec<u32>,
+    /// Only in files from when there was one key per effect.
+    #[serde(default, skip_serializing)]
+    key: Option<u32>,
     params: BTreeMap<String, f32>,
 }
 
 impl From<Slot> for SlotFile {
     fn from(s: Slot) -> Self {
         let info = s.kind.info();
-        Self { effect: info.name.into(), on: s.on, params: params::to_map(info.params, &s.values) }
+        Self { effect: info.name.into(), on: s.on, keys: s.keys, key: None, params: params::to_map(info.params, &s.values) }
     }
 }
 
@@ -233,8 +300,12 @@ impl TryFrom<SlotFile> for Slot {
     type Error = String;
     fn try_from(f: SlotFile) -> Result<Self, String> {
         let kind = FxKind::ALL.into_iter().find(|k| k.info().name == f.effect);
+        if kind.is_none() {
+            log!(File, "read", name = f.effect, error = "unknown effect");
+        }
         let kind = kind.ok_or_else(|| format!("unknown effect \"{}\"", f.effect))?;
-        Ok(Self { id: 0, kind, on: f.on, values: params::from_map(kind.info().params, &f.params) })
+        let keys = f.keys.into_iter().chain(f.key).collect();
+        Ok(Self { id: 0, kind, on: f.on, keys, values: params::from_map(kind.info().params, &f.params) })
     }
 }
 
@@ -278,7 +349,7 @@ mod conformance {
     use crate::dsp::{Rng, sin1};
 
     const SR: f32 = 48000.0;
-    const CTX: Ctx = Ctx { bpm: 120.0 };
+    const CTX: Ctx = Ctx::new(120.0);
 
     /// All effects, or those with the text of the variable `DEVICE` in their name.
     fn kinds() -> impl Iterator<Item = FxKind> {
@@ -325,6 +396,40 @@ mod conformance {
         }
     }
 
+    /// A loud key has an effect on `keyed` effects and on no others.
+    #[test]
+    fn keys_are_used_as_declared() {
+        for k in kinds() {
+            let info = k.info();
+            let mut changed = false;
+            for i in 0..info.presets.len() {
+                let run = |key: Option<f32>, size: usize| {
+                    let mut e = Slot::new(1, k, i).build(SR);
+                    let (mut l, mut r) = signal(24000);
+                    l.iter_mut().chain(&mut r).for_each(|x| *x *= 0.05);
+                    let key = key.map(|g| {
+                        let (l, r) = signal(24000);
+                        (l.iter().map(|x| x * g).collect::<Vec<_>>(), r.iter().map(|x| x * g).collect::<Vec<_>>())
+                    });
+                    for at in (0..l.len()).step_by(size) {
+                        let end = (at + size).min(l.len());
+                        let side = key.as_ref().map(|k| (&k.0[at..end], &k.1[at..end]));
+                        e.process(&mut l[at..end], &mut r[at..end], &Ctx { side, ..CTX });
+                    }
+                    l
+                };
+                let far = |a: &[f32], b: &[f32]| a.iter().zip(b).fold(0.0f32, |m, (a, b)| m.max((a - b).abs()));
+                let loud = run(Some(1.0), 64);
+                changed |= far(&run(None, 64), &loud) > 1e-3;
+                // The key of the ring modulator is not a replacement for the input but for a tone.
+                let same = k == FxKind::RingMod || far(&run(Some(0.05), 64), &run(None, 64)) < 1e-6;
+                assert!(same, "{}: a key like the input", info.name);
+                assert!(far(&run(Some(1.0), 7), &loud) < 1e-3, "{}: depends on the block size", info.name);
+            }
+            assert_eq!(changed, info.keyed, "{}", info.name);
+        }
+    }
+
     #[test]
     fn tables_are_valid() {
         for k in kinds() {
@@ -361,7 +466,7 @@ mod conformance {
         for k in kinds() {
             for hi in [false, true] {
                 let values = k.info().params.iter().map(|d| if hi { d.max } else { d.min }).collect();
-                let mut e = Slot { id: 1, kind: k, on: true, values }.build(SR);
+                let mut e = Slot { id: 1, kind: k, on: true, keys: vec![], values }.build(SR);
                 let (mut l, mut r) = signal(48000 * 4);
                 run(&mut *e, &mut l, &mut r, 64);
                 assert!(l.iter().chain(&r).all(|x| x.is_finite() && x.abs() < 60.0), "{k:?} {hi}");

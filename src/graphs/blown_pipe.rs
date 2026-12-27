@@ -1,7 +1,8 @@
 //! The harmonics of the pipe, the breath envelope and the output filters of the Blown Pipe
 //! Waveguide.
 
-use crate::graph::{Graph, Handle, Look, View, gain_pos, hz_at, hz_pos};
+use crate::graph::{Graph, Handle, Look, View, gain_pos, hz_at, hz_pos, sine};
+use crate::lfo_graph;
 use std::f32::consts::PI;
 
 /// Number of harmonics shown.
@@ -11,11 +12,8 @@ const REF_HZ: f32 = 261.63;
 
 pub const GRAPHS: &[Graph] = &[
     Graph::new("", harmonics, &[
-        // The level of the fifth harmonic changes by 0.9 of 14 dB of the 48 dB shown.
         Handle::new(None, Some("breath.pressure"), |v| level_at(v, 5)).span(1.0, 0.26),
-        // The reflection filter lowers the ninth harmonic by about 12 dB over the range.
         Handle::new(None, Some("pipe.damping"), |v| level_at(v, 9)).span(1.0, -0.25),
-        // The corner of the output filter lies between 1.6 and 37.6 times the pitch.
         Handle::new(None, Some("tone.tone"), |v| level_at(v, 15)).span(1.0, 0.42),
     ])
     .look(Look::Bars(HARMONICS)),
@@ -27,20 +25,32 @@ pub const GRAPHS: &[Graph] = &[
         .span(ATTACK, 0.75),
         Handle::new(Some("Release"), None, |v| (ATTACK * v.norm("Attack") + HOLD + RELEASE * v.norm("Release"), 0.0))
             .span(RELEASE, 1.0),
-    ]),
+    ])
+    .now(|v, l, line| {
+        if let Some(at) = l.get(0) {
+            let attack = ATTACK * v.norm("Attack") * at.min(1.0);
+            line(if at < 3.0 { attack } else { attack + HOLD + RELEASE * v.norm("Release") * (at - 3.0) });
+        }
+    }),
+    lfo_graph!("Vibrato", 1, "Rate", |v: &View| v.norm("Depth"), ["Depth"], sine),
     Graph::new("Tone", output, &[
-        // The corner lies at 418 Hz to 9.8 kHz at this pitch: 0.46 of the axis.
+        // The corner lies at 750 Hz to 14 kHz at this pitch: 0.424 of the axis.
         Handle::new(Some("Tone"), None, |v| {
             let x = hz_pos(tone_corner(v.get("Tone")));
             (x, output(v, x))
         })
-        .span(0.46, 1.0),
-        // The range of 200 Hz to 4 kHz is 0.434 of the axis; the peak is up to 6 dB high.
+        .span(0.424, 1.0),
+        // The range of 200 Hz to 4 kHz is 0.434 of the axis; the peak is up to 12 dB high.
         Handle::new(Some("Body Hz"), Some("Body"), |v| {
             let x = hz_pos(v.get("Body Hz"));
             (x, output(v, x))
         })
-        .span(0.434, 0.125),
+        .span(0.434, 0.25),
+        Handle::new(Some("Body 2 Hz"), Some("Body 2"), |v| {
+            let x = hz_pos(v.get("Body 2 Hz"));
+            (x, output(v, x))
+        })
+        .span(0.4, 0.25),
     ]),
 ];
 
@@ -50,36 +60,48 @@ fn level_at(v: &View, n: u16) -> (f32, f32) {
     (x, harmonics(v, x))
 }
 
-/// The levels of the harmonics of the bore for a note at `REF_HZ`, from 0 dB at the top to -48 dB.
+/// The levels of the harmonics for a note at `REF_HZ`, from 0 dB at the top to -48 dB.
 ///
-/// The factors are the ones of the loop: the lowpass of the reflection, the lowpass of the jet,
-/// the comb of the overblow and the output lowpass. The source is a slope that rises with the
-/// pressure, and the parity depends on the excitation: the clarinet has few even harmonics,
-/// the others have more of them with the embouchure. The source is a rough model; the levels
-/// of the real loop are set by the nonlinearity.
+/// The source is a rough model of each excitation: the parity of the pipe, the slope that
+/// depends on the pressure, and the closed time of the reed on a cone. The losses, the overblow,
+/// the bell and the tone are the ones of the instrument. The highest of the bars is not at the
+/// top, since the level of the note depends on the pressure and the tone.
 fn harmonics(v: &View, x: f32) -> f32 {
     let n = (x * HARMONICS as f32).floor() + 1.0;
     let kind = v.get("pipe.excite") as usize;
-    let (emb, jet, damp) = (v.get("pipe.embouch"), v.get("pipe.jet_delay"), v.get("pipe.damping"));
+    let (emb, damp) = (v.get("pipe.embouch"), v.get("pipe.damping"));
     let (ob, pressure, tone) = (v.get("pipe.overblow"), v.get("breath.pressure"), v.get("tone.tone"));
-    let mut a = n.powf(-(1.6 - 0.9 * pressure));
-    if n as u32 % 2 == 0 {
-        a *= if kind == 1 { 0.05 } else { 0.15 + 0.85 * emb };
+    let stopped = kind == 1 || kind == 4;
+    let even = (n as u32).is_multiple_of(2);
+    let slope = match kind {
+        0 | 4 => 3.2 - 0.9 * pressure,
+        3 => 3.4 - 1.2 * pressure - 1.4 * v.get("pipe.brassy") * pressure,
+        _ => 1.6 - 0.6 * pressure,
+    };
+    let mut a = n.powf(-slope);
+    if even {
+        a *= match kind {
+            0 => 0.1 + 1.2 * emb,
+            1 | 4 => 0.05,
+            _ => 1.0,
+        };
     }
-    if kind == 0 {
-        // The jet is a fraction of the period; a short one is brighter.
-        let jr = 0.5 - 0.3 * jet;
-        a /= (1.0 + (n * jr / 4.0).powi(2)).sqrt();
+    if kind == 2 {
+        let tip = (REF_HZ / v.get("pipe.cone_hz")).clamp(0.18, 0.3);
+        a *= (PI * n * tip).sin().abs() / (PI * tip).sin();
     }
-    let reflect = 2.6 + 14.0 * (1.0 - damp) * (1.0 - damp);
-    a /= (1.0 + (n / reflect).powi(2)).sqrt();
-    // The comb of the overblow raises the harmonic `h` and leaves the fundamental alone.
-    let h = if kind == 1 { 3.0 } else { 2.0 };
-    let c = (0.2 * ob * ob).min(0.12);
-    a *= (1.0 - 2.0 * c * (PI * n / h).cos()) / (1.0 - 2.0 * c * (PI / h).cos());
-    a /= 1.0 + 1.6 * ob * ob;
-    a /= (1.0 + (n / (1.6 + 36.0 * tone * tone)).powi(2)).sqrt();
-    (1.0 + 20.0 * a.max(1e-6).log10() / 48.0).max(0.0)
+    let hz = n * REF_HZ;
+    a /= (1.0 + (hz / (7000.0 * 0.1f32.powf(damp))).powi(2)).sqrt();
+    // The overblow lowers all harmonics that are not multiples of the harmonic `h`.
+    let h = if stopped { 3 } else { 2 };
+    if !(n as u32).is_multiple_of(h) {
+        a *= (1.0 - ob).powi(2).max(1e-3);
+    }
+    // The bell, relative to the second harmonic, as in the instrument.
+    let bell = |hz: f32| hz / hz.hypot(v.get("pipe.bell_hz"));
+    a *= bell(hz) / bell(2.0 * REF_HZ);
+    a *= tone_gain(tone, hz);
+    (0.85 + 20.0 * a.max(1e-6).log10() / 48.0).clamp(0.0, 1.0)
 }
 
 /// The widths of the attack, the hold and the release of [`breath`], with the attack and the
@@ -107,27 +129,33 @@ fn breath(v: &View, x: f32) -> f32 {
     level.clamp(0.0, 1.0) * top(v)
 }
 
-/// The corner of the lowpass in the output, at `REF_HZ`.
+/// The corner of the lowpass in the output, for a loud note at `REF_HZ`.
 fn tone_corner(tone: f32) -> f32 {
-    REF_HZ * (1.6 + 36.0 * tone * tone)
+    (700.0 * 20f32.powf(tone)).hypot(REF_HZ)
 }
 
-/// The response of the output: the lowpass of the tone and the body, a band-pass added to the
-/// signal. The two filters of the channels, which are 3 % up and down, are drawn as one.
+/// The gain of the lowpass in the output, which has two poles.
+fn tone_gain(tone: f32, hz: f32) -> f32 {
+    1.0 / (1.0 + (hz / tone_corner(tone)).powi(2))
+}
+
+/// The response of the output: the lowpass of the tone and the two formants of the body, which
+/// are band-passes added to the signal. The filters of the channels, which are 3 % up and down,
+/// are drawn as one.
 fn output(v: &View, x: f32) -> f32 {
     let hz = hz_at(x);
-    let lowpass = 1.0 / (1.0 + (hz / tone_corner(v.get("Tone"))).powi(2)).sqrt();
+    let lowpass = tone_gain(v.get("Tone"), hz);
     let k = 2.0 - 1.96 * 0.6f32.sqrt();
-    let (mut re, mut im) = (0.0, 0.0);
-    for s in [0.97, 1.03] {
-        // H = jw / (1 - w^2 + k jw), with w = hz / f0.
-        let w = hz / (v.get("Body Hz") * s);
-        let (a, b) = (1.0 - w * w, k * w);
-        let n = a * a + b * b;
-        re += 0.5 * k * w * w / n;
-        im += 0.5 * w * a / n;
+    let (mut re, mut im) = (1.0, 0.0);
+    for (amount, centre) in [("Body", "Body Hz"), ("Body 2", "Body 2 Hz")] {
+        for s in [0.97, 1.03] {
+            // H = jw / (1 - w^2 + k jw), with w = hz / f0.
+            let w = hz / (v.get(centre) * s);
+            let (a, b) = (1.0 - w * w, k * w);
+            let g = 0.5 * 1.5 * v.get(amount) / (a * a + b * b);
+            re += g * w * b;
+            im += g * w * a;
+        }
     }
-    let body = v.get("Body");
-    let (re, im) = (1.0 + body * re, body * im);
-    gain_pos((re * re + im * im).sqrt() * lowpass, 0.8, 48.0)
+    gain_pos((re * re + im * im).sqrt() * lowpass, 0.7, 48.0)
 }

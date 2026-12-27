@@ -1,6 +1,6 @@
 //! Oscillator waves, the filter response, the envelopes and the LFO of the Analog Subtractive.
 
-use crate::adsr_graph;
+use crate::{adsr_graph, lfo_graph};
 use crate::graph::{Graph, Handle, Look, Pass, View, filter_gain, gain_pos, hz_at, hz_pos, wave};
 
 pub const GRAPHS: &[Graph] = &[
@@ -17,9 +17,11 @@ pub const GRAPHS: &[Graph] = &[
         Handle::new(Some("Cutoff"), Some("Reso"), |v| (hz_pos(v.get("Cutoff")), 0.25 + 0.65 * v.get("Reso")))
             .span(0.926, 0.65),
     ])
-    .look(Look::Area),
-    adsr_graph!("Filter env", "Attack", "Decay", "Sustain", "Release"),
-    adsr_graph!("Amp env", "Attack", "Decay", "Sustain", "Release"),
+    .look(Look::Area)
+    .now(|_, l, line| l.get(3).into_iter().for_each(|hz| line(hz_pos(hz)))),
+    adsr_graph!("Filter env", 1, "Attack", "Decay", "Sustain", "Release"),
+    adsr_graph!("Amp env", 0, "Attack", "Decay", "Sustain", "Release"),
+    lfo_graph!("LFO", 2, "Rate", full, [], lfo),
 ];
 
 /// Two cycles of the oscillator, or more or fewer after a transposition.
@@ -45,4 +47,19 @@ fn filter(v: &View, x: f32) -> f32 {
         _ => filter_gain(Pass::High, cut, reso, hz),
     };
     gain_pos(gain, 0.6, 60.0)
+}
+
+/// The LFO is drawn at its full height, as it has several depths.
+fn full(_: &View) -> f32 {
+    1.0
+}
+
+/// The waves of the LFO. The random values of the last one are examples.
+fn lfo(v: &View, t: f32) -> f32 {
+    match v.get("Wave") as usize {
+        0 => wave(0, t),
+        1 => wave(1, t),
+        2 => wave(2, t),
+        _ => 2.0 * ((t.floor() + 1.0) * 0.618).fract() - 1.0,
+    }
 }

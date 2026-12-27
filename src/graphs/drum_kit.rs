@@ -4,6 +4,8 @@
 //! of the curve to the left or right, and the handle of a decay follows the pointer exactly.
 
 use crate::graph::{Graph, Handle, Look, Pass, View, filter_gain, gain_pos, hz_at, hz_pos};
+use crate::live::Live;
+use crate::synth::drum_kit::{BELL, CLAP, CRASH, HAT, KICK, OPEN, RIM, SHAKER, SNARE, TOM};
 
 const T0: f32 = 0.003;
 const T1: f32 = 8.0;
@@ -35,16 +37,24 @@ const fn ln(x: f32) -> f32 {
     sum
 }
 
+/// The line at the time since the last hit of some pads.
+fn hit(l: &Live, pads: std::ops::Range<usize>, line: &mut dyn FnMut(f32)) {
+    if let Some(t) = pads.filter_map(|p| l.get(p)).min_by(f32::total_cmp) {
+        line(pos(t.max(T0)));
+    }
+}
+
 /// The amplitude envelope of a pad. The output level is applied squared in the sound. The
 /// decay handle is at the point where the envelope has fallen to one tenth (-20 dB).
 macro_rules! decay {
-    ($group:literal, $d:literal, $lo:literal, $hi:literal, $l:literal) => {
+    ($group:literal, $d:literal, $lo:literal, $hi:literal, $l:literal, $pads:expr) => {
         Graph::new($group, |v, x| v.get($l).powi(2) * fade(time(x), v.get($d)), &[
             Handle::new(Some($d), None, |v| (pos(0.333 * v.get($d)), 0.1 * v.get($l).powi(2)))
                 .span(ln($hi / $lo) / AXIS, 1.0),
             Handle::new(None, Some($l), |v| (0.02, v.get($l).powi(2) * fade(time(0.02), v.get($d)))).span(1.0, 0.95),
         ])
         .look(Look::Area)
+        .now(|_, l, line| hit(l, $pads, line))
     };
 }
 
@@ -52,9 +62,10 @@ pub const GRAPHS: &[Graph] = &[
     Graph::new("Kick", kick_pitch, &[
         Handle::new(None, Some("Tune"), |v| (0.95, kick_pitch(v, 0.95))).span(1.0, 0.31),
         Handle::new(None, Some("Punch"), |v| (0.02, kick_pitch(v, 0.02))).span(1.0, 0.47),
-    ]),
-    decay!("Kick", "Decay", 0.08, 2.0, "Level"),
-    decay!("Snare", "Decay", 0.05, 0.8, "Level"),
+    ])
+    .now(|_, l, line| hit(l, KICK..KICK + 1, line)),
+    decay!("Kick", "Decay", 0.08, 2.0, "Level", KICK..KICK + 1),
+    decay!("Snare", "Decay", 0.05, 0.8, "Level", SNARE..SNARE + 1),
     Graph::new("Snare", snare_spectrum, &[
         Handle::new(Some("Tune"), None, |v| (hz_pos(v.get("Tune")), snare_spectrum(v, hz_pos(v.get("Tune"))))).span(0.159, 1.0),
         Handle::new(None, Some("Snap"), |v| (0.9, snare_spectrum(v, 0.9))).span(1.0, 0.55),
@@ -65,37 +76,39 @@ pub const GRAPHS: &[Graph] = &[
             .span(ln(1.0 / 0.05) / AXIS, 1.0),
         Handle::new(None, Some("Level"), |v| (pos(0.01), v.get("Level").powi(2))).span(1.0, 1.0),
     ])
-    .look(Look::Area),
+    .look(Look::Area)
+    .now(|_, l, line| hit(l, CLAP..CLAP + 1, line)),
     Graph::new("Clap", clap_band, &[
         Handle::new(Some("Tone"), None, |v| (hz_pos(800.0 + 1600.0 * v.get("Tone")), 0.85)).span(0.159, 1.0),
     ])
     .look(Look::Area),
-    decay!("Hats", "Closed", 0.015, 0.3, "Level"),
-    decay!("Hats", "Open", 0.08, 1.5, "Level"),
+    decay!("Hats", "Closed", 0.015, 0.3, "Level", HAT..HAT + 1),
+    decay!("Hats", "Open", 0.08, 1.5, "Level", OPEN..OPEN + 1),
     Graph::new("Toms", tom_pitch, &[
         Handle::new(None, Some("Tune"), |v| (0.95, tom_pitch(v, 0.95))).span(1.0, 0.44),
-    ]),
-    decay!("Toms", "Decay", 0.08, 1.2, "Level"),
-    decay!("Rim", "Decay", 0.008, 0.4, "Level"),
+    ])
+    .now(|_, l, line| hit(l, TOM..TOM + 3, line)),
+    decay!("Toms", "Decay", 0.08, 1.2, "Level", TOM..TOM + 3),
+    decay!("Rim", "Decay", 0.008, 0.4, "Level", RIM..RIM + 1),
     Graph::new("Rim", rim_spectrum, &[
         Handle::new(Some("Tune"), None, |v| (hz_pos(v.get("Tune")), 0.85)).span(ln(4.0) / HZ_AXIS, 1.0),
     ])
     .look(Look::Area),
-    decay!("Shaker", "Decay", 0.015, 0.8, "Level"),
+    decay!("Shaker", "Decay", 0.015, 0.8, "Level", SHAKER..SHAKER + 1),
     Graph::new("Shaker", shaker_band, &[
         Handle::new(Some("Tone"), None, |v| (hz_pos(v.get("Tone")), 0.85)).span(ln(4.8) / HZ_AXIS, 1.0),
     ])
     .look(Look::Area),
-    decay!("Bell", "Decay", 0.04, 2.0, "Level"),
+    decay!("Bell", "Decay", 0.04, 2.0, "Level", BELL..BELL + 1),
     Graph::new("Bell", bell_spectrum, &[
         Handle::new(Some("Tune"), None, |v| (hz_pos(v.get("Tune")), bell_spectrum(v, hz_pos(v.get("Tune")))))
             .span(ln(5.0) / HZ_AXIS, 1.0),
     ])
     .look(Look::Area),
-    decay!("Crash", "Decay", 0.3, 5.0, "Level"),
+    decay!("Crash", "Decay", 0.3, 5.0, "Level", CRASH..CRASH + 1),
     Graph::new("Crash", crash_band, &[
         Handle::new(Some("Tone"), None, |v| (hz_pos(v.get("Tone")), crash_band(v, hz_pos(v.get("Tone")))))
-            .span(ln(6.0) / HZ_AXIS, 1.0),
+            .span(ln(80.0) / HZ_AXIS, 1.0),
     ])
     .look(Look::Area),
     Graph::new("Bus", bus_transfer, &[

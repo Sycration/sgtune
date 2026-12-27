@@ -3,14 +3,15 @@
 use super::song::label_step;
 use super::{Ui, header, rect};
 use crate::actions::Pane;
-use crate::app::{App, Hit};
+use crate::app::{App, Drag, Hit, Modal, Part};
+use crate::input::roll::{self, span};
 use crate::music::{PPQ, pitch_name};
 use crate::ui::theme::Rgb;
 use ratatui::layout::Rect;
 
 const KEYS: u16 = 8;
 
-fn is_black(p: u8) -> bool {
+pub fn is_black(p: u8) -> bool {
     [1, 3, 6, 8, 10].contains(&(p % 12))
 }
 
@@ -92,7 +93,19 @@ pub fn draw(app: &mut App, ui: &mut Ui, r: Rect) {
     }
     app.held.iter().for_each(|h| lit[h.pitch as usize] = true);
 
-    let range = app.range_rows();
+    // What a press would act on, or the area that is being selected.
+    let hover = app.hover.filter(|(x, y)| {
+        let inside = *x >= grid.x && *x < grid.right() && *y >= grid.y && *y < grid.bottom();
+        inside && matches!(app.drag, Drag::None) && matches!(app.modal, Modal::None)
+    });
+    let target = hover.and_then(|(x, y)| roll::under(app, x, y));
+    let blank = hover.filter(|_| target.is_none()).map(|(x, y)| {
+        (v.tick(x).div_euclid(g) * g, crate::input::row_at(app, y))
+    });
+    let range = match app.drag {
+        Drag::Marquee { from, to, .. } if from != to => Some(span(from, to, v.tpc)),
+        _ => app.range_rows(),
+    };
     let cursor = App::row_of(&rows, app.roll.pitch);
     let stamps: Vec<usize> = app.stamp_pitches(app.roll.pitch).iter().map(|p| App::row_of(&rows, *p)).collect();
 
@@ -122,6 +135,9 @@ pub fn draw(app: &mut App, ui: &mut Ui, r: Rect) {
             }
             if range.is_some_and(|(s, e, hi, lo)| a + v.tpc > s && a < e && row >= hi && row <= lo) {
                 *c = c.mix(t.accent, 0.22);
+            }
+            if blank.is_some_and(|(s, k)| k == row && a + v.tpc > s && a < s + g) {
+                *c = c.mix(t.text, 0.14);
             }
             if focused && a + v.tpc > app.roll.at && a < app.roll.at + g {
                 if row == cursor {
@@ -155,11 +171,14 @@ pub fn draw(app: &mut App, ui: &mut Ui, r: Rect) {
             }
         }
         if let Some(c) = clip {
-            for n in c.notes.iter().filter(|n| n.pitch == p) {
+            for (i, n) in c.notes.iter().enumerate().filter(|(_, n)| n.pitch == p) {
                 let now = head.is_some_and(|h| n.start <= h && h < n.end());
                 let mut c = t.bg.mix(color, 0.45 + 0.55 * n.vel as f32 / 127.0);
                 if n.sel {
                     c = t.bright.mix(color, 0.25);
+                }
+                if target.is_some_and(|h| h.0 == i) {
+                    c = c.mix(t.text, 0.3);
                 }
                 if n.start >= len {
                     c = c.mix(t.bg, 0.7);
@@ -221,6 +240,12 @@ pub fn draw(app: &mut App, ui: &mut Ui, r: Rect) {
                 }
             }
         }
+    }
+
+    // The edge by which a note would be resized.
+    if !half && let (Some((x, y)), Some((_, part @ (Part::Left | Part::Right)))) = (hover, target) {
+        ui.tint(x, y, color, 1.0);
+        ui.put(x, y, if part == Part::Left { "▌" } else { "▐" }, t.bright);
     }
 
     if let Some(h) = head {
@@ -320,6 +345,9 @@ fn velocity(app: &mut App, ui: &mut Ui, r: Rect, color: Rgb, cursor: usize, rows
             let c = if on { color.mix(t.bright, 0.35) } else { color.mix(t.bg, 0.45) };
             ui.column(rect(r.x + col as u16, r.y, 1, r.height), n.vel as f32 / 127.0, |_| c, t.bg);
         }
+    }
+    if matches!(app.drag, Drag::Vel { .. }) {
+        ui.right(r.x - 1, r.y, &app.roll.vel.to_string(), t.accent);
     }
     app.hits.push((r, Hit::RollVel));
 }

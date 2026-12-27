@@ -14,7 +14,8 @@ const PARAMS: Defs = &[
 
 pub static INFO: FxInfo = FxInfo {
     name: "Waveshaper Drive",
-    about: "saturation to fuzz",
+    keyed: false,
+    reductions: 0,
     params: PARAMS,
     presets: &[
         ("Warm", &[]),

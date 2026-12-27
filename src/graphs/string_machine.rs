@@ -1,7 +1,7 @@
 //! The registers, the envelope, the tone filters, the ensemble and the phaser of the String
 //! Machine Ensemble.
 
-use crate::graph::{ADSR, Graph, Handle, Look, Pass, View, adsr, filter_gain, gain_pos, hz_at, hz_pos};
+use crate::graph::{ADSR, Graph, Handle, Look, Pass, View, adsr, adsr_pos, filter_gain, gain_pos, hz_at, hz_pos};
 use std::f32::consts::TAU;
 
 /// The registers as bars. The bars are the level of each register, before the fixed gains.
@@ -24,7 +24,12 @@ pub const GRAPHS: &[Graph] = &[
         Handle::new(Some("Release"), None, |v| (v.norm("Attack") * ADSR[0] + ADSR[2] + v.norm("Release") * ADSR[3], 0.0))
             .span(ADSR[3], 1.0),
     ])
-    .look(Look::Area),
+    .look(Look::Area)
+    .now(|v, l, line| {
+        if let Some(at) = l.get(0) {
+            line(adsr_pos(v.norm("Attack"), 0.0, v.norm("Release"), at));
+        }
+    }),
     Graph::new("Tone", tone, &[
         // The range of 20 Hz to 1 kHz is 0.566 of the axis, and 800 Hz to 16 kHz is 0.434.
         Handle::new(Some("Low Cut"), None, |v| (hz_pos(v.get("Low Cut")), tone(v, hz_pos(v.get("Low Cut"))))).span(0.566, 1.0),
@@ -33,10 +38,12 @@ pub const GRAPHS: &[Graph] = &[
     .look(Look::Area),
     Graph::new("Ensemble", ensemble, &[
         Handle::new(None, Some("Depth"), |v| (0.25 / v.get("Slow") / 3.0, 0.5 + 0.45 * SLOW * v.get("Depth") / REACH)).span(1.0, 0.45 * SLOW / REACH),
-    ]),
+    ])
+    .now(|v, l, line| l.cycle(1, 3.0 * v.get("Slow")).into_iter().for_each(line)),
     Graph::new("Phaser", sweep, &[
         Handle::new(None, Some("Depth"), |v| (0.125, 0.5 + 0.5 * v.get("Depth"))).span(1.0, 0.5),
-    ]),
+    ])
+    .now(|_, l, line| l.cycle(2, 2.0).into_iter().for_each(line)),
 ];
 
 /// The delay swing of the slow LFO, and of the two LFOs at most, in milliseconds.

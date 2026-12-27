@@ -23,7 +23,6 @@ const PARAMS: Defs = &[
 
 pub static INFO: Info = Info {
     name: "Sine Organ",
-    about: "two sines per voice",
     params: PARAMS,
     presets: &[("Plain", &[]), ("Slow", &[("env.attack", 0.8), ("env.release", 1.0)])],
     pads: &[],

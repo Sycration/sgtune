@@ -64,7 +64,8 @@ const PARAMS: Defs = &[
 
 pub static INFO: FxInfo = FxInfo {
     name: "Worn Tape Echo",
-    about: "three-head tape delay",
+    keyed: false,
+    reductions: 0,
     params: PARAMS,
     presets: &[
         ("Dotted Tape", &[]),
@@ -268,7 +269,7 @@ mod tests {
         l[100] = 1.0;
         let mut r = l.clone();
         for (l, r) in l.chunks_mut(64).zip(r.chunks_mut(64)) {
-            e.process(l, r, &Ctx { bpm: 120.0 });
+            e.process(l, r, &Ctx::new(120.0));
         }
         for h in 1..=3 {
             let want = 100 + 4800 * h;
@@ -288,7 +289,7 @@ mod tests {
         for i in 0..400 {
             let mut l: Vec<f32> = (0..64).map(|j| if i < 20 { ((i * 64 + j) as f32 * 0.05).sin() * 0.5 } else { 0.0 }).collect();
             let mut r = l.clone();
-            e.process(&mut l, &mut r, &Ctx { bpm: 120.0 });
+            e.process(&mut l, &mut r, &Ctx::new(120.0));
             if i > 300 {
                 peak = l.iter().fold(peak, |a, b| a.max(b.abs()));
             }

@@ -18,6 +18,7 @@
 
 use super::{Info, Mode, Poly, Synth, Voice};
 use crate::dsp::{Env, EnvRates, Rng, Svf, SvfK, pitch_hz, sin1, wrap};
+use crate::live::Report;
 use crate::params::{Curve::*, Defs, Smooth, Unit, choice, p, pct, secs};
 use std::f32::consts::{PI, TAU};
 use std::sync::OnceLock;
@@ -78,7 +79,6 @@ const PARAMS: Defs = &[
 
 pub static INFO: Info = Info {
     name: "Wavetable Morph Synth",
-    about: "morphing wavetables, warp, unison",
     params: PARAMS,
     presets: &[
         ("Sweep Pluck", &[
@@ -536,6 +536,8 @@ struct V {
     fr: [Svf; 2],
     k: SvfK,
     flat: SvfK,
+    /// The present cutoff.
+    hz: f32,
     fresh: bool,
 }
 
@@ -604,6 +606,7 @@ impl Wavetable {
                 fr: Default::default(),
                 k: SvfK::default(),
                 flat: SvfK::default(),
+                hz: 0.0,
                 fresh: true,
             }),
             tick: 0,
@@ -652,6 +655,16 @@ impl Synth for Wavetable {
             self.tick = (self.tick + n) % CTRL;
             self.voices(&mut l[at..at + n], &mut r[at..at + n], ctl);
             at += n;
+        }
+    }
+
+    // The envelopes of the amplitude, the filter and the position, the phase of the LFO, and the
+    // cutoff in Hz.
+    fn live(&self, out: &mut Report) {
+        if let Some(vo) = self.poly.latest() {
+            let v = &self.par.now;
+            (out[0], out[1], out[2]) = (vo.amp.at(v[33]), vo.filt.at(v[30]), vo.pos_env.at(v[20]));
+            (out[3], out[4]) = (vo.lfo, vo.hz);
         }
     }
 }
@@ -727,6 +740,7 @@ impl Wavetable {
                 let oct = f_env * vo.filt.level * 6.0 * (1.0 - vel_sens + vel_sens * vo.vel)
                     + track * (vo.pitch - 60.0) / 12.0;
                 let hz = (cutoff * oct.exp2()).clamp(20.0, 19000.0);
+                vo.hz = hz;
                 vo.k = SvfK::new(hz, reso, sr);
                 vo.flat = SvfK::new(hz, 0.09, sr);
                 vo.fresh = false;

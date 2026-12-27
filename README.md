@@ -11,19 +11,26 @@ cargo run --release -- --demo
 
 ## Making something
 
-1. `sgtune` starts with four empty tracks. `1`–`4` switch between song, notes, sound and mixer.
-2. In the notes pane, `enter` or a click adds a note. Drag to move it, drag its end to resize it,
-   right-click to erase. Clips are created and extended as needed.
+1. `sgtune` starts with four empty tracks. `1`–`5` switch between song, notes, sound, mixer and
+   routing.
+2. In the notes pane, `enter` or a double-click adds a note. Clips are created and extended as
+   needed.
 3. `c` changes the chord stamp, so one key press adds a chord in the song's scale.
 4. `g` fills the clip with an idea. Ideas on all tracks follow one chord progression; `V` picks
    a new one and `G` tries again.
-5. `k` turns the computer keyboard into a piano, and `r` records. With playback stopped, notes
-   are entered step by step.
+5. `k` turns the computer keyboard into a piano, with `z` and `x` for an octave down and up, and
+   `r` records. With playback stopped, notes are entered step by step.
 6. In the song pane, `d` duplicates a clip and `.` repeats its pattern.
 7. `ctrl+e` exports a 24-bit WAV.
+8. `ctrl+g` shows a sea goat in the song pane that dances to the beat.
 
 In terminals with the kitty keyboard protocol (kitty, foot, ghostty, WezTerm, Alacritty), notes
 last as long as the key is held. In others, a played note has a fixed length.
+
+If notes in kitty on Wayland do not end when the key is released, an input method (for example the
+on-screen keyboard of KDE Plasma) is in between, and releases of letters are lost. The line
+`wayland_enable_ime no` in `kitty.conf` turns that off for kitty, along with input methods for
+languages such as Chinese and Japanese.
 
 ## Instruments
 
@@ -43,25 +50,92 @@ last as long as the key is held. In others, a played note has a fixed length.
 | **Modal Mallet Percussion** | Struck bars, bowls, plates, drums and bells |
 | **Formant Vocal Synth** | Sung vowels, from a solo voice to a choir |
 | **Granular Cloud Synth** | Clouds of grains from six built-in sources |
-| **Blown Pipe Waveguide** | Physical model of flutes, clarinets and reeds |
+| **Blown Pipe Waveguide** | Physical model of flutes, reeds and brass |
 
 Adding one: [docs/INSTRUMENTS.md](docs/INSTRUMENTS.md).
 
+## MIDI effects
+
+The notes of a track can be changed before they are sent to the instrument. In the sound pane, `n`
+or the `+` at the left of the chain adds a MIDI effect. The picture shows the notes of the clip
+before and after it. The effects are also applied to notes that are played live.
+
+| MIDI effect | |
+|---|---|
+| Step Arpeggiator | up, down, both, as played, random or whole chords, over up to 4 octaves |
+| Chord Stacker | up to four more notes, in steps of the scale or in semitones |
+| Chord Strummer | the notes of a chord shortly after each other |
+| Note Echo | repeats that can climb or fall through the scale |
+| Note Ratchet | rolls and stutters while a note is held |
+| Scale Quantizer | moves notes into the scale of the song or another one, or removes them |
+| Pitch Transposer | octaves, semitones and scale steps |
+| Velocity Shaper | range, curve and random changes |
+| Note Length Shaper | relative or fixed lengths |
+| Timing & Velocity Humanizer | small differences between notes |
+| Note Chance Gate | leaves out some notes |
+| Bouncing Ball Sequencer | replaces the notes in the clips by those of balls that bounce on a piano keyboard |
+
+`R` realizes them: the result is written into the clips of the track as ordinary notes, and the
+effects are removed. In the sound pane, only the selected MIDI effect and those before it are
+realized. `u` brings them back.
+
+The Bouncing Ball Sequencer only plays where the track has a clip, which can be empty. The balls are
+thrown at the start of each clip and are shown at the position of the song in the sound pane. With
+`Restart`, they are thrown again after some bars; another `Seed` gives another throw.
+With `Gravity` at 0, keys are only struck if `Direction` is `Random`.
+
+Adding one: [docs/MIDI_EFFECTS.md](docs/MIDI_EFFECTS.md).
+
 ## Effects
 
-Every track, and the master, has a chain of up to eight effects. In the sound pane, `a` adds one,
+Every track, every bus and the master has a chain of up to eight effects. In the sound pane, `a` adds one,
 `,` and `.` move between devices, `alt` with the arrows reorders, `B` bypasses and `x` removes.
 
 | | |
 |---|---|
-| Level | Stereo Compressor, 3-Band Compressor, Noise Gate, Tremolo Auto-Panner |
-| Tone | 3-Band EQ, Resonant Sweep Filter, Waveshaper Drive, Bit Crusher, Ring Modulator |
+| Level | Stereo Compressor, 3-Band Compressor, Peak Limiter, Noise Gate, Tremolo Auto-Panner |
+| Tone | 3-Band EQ, 8-Band Parametric EQ, Resonant Sweep Filter, Waveshaper Drive, Bit Crusher, Ring Modulator, Channel Vocoder |
 | Movement and pitch | Stereo Chorus, Allpass Phaser, Granular Pitch Shifter |
-| Space | Ping-Pong Delay, Worn Tape Echo, FDN Reverb, Shimmer Reverb, Stereo Width Shaper |
+| Space | Ping-Pong Delay, Worn Tape Echo, FDN Reverb, Shimmer Reverb, Ray-Traced Room Reverb, Stereo Width Shaper |
+| Display | Oscilloscope / Vectorscope, Spectrum Analyzer |
 
-A delay and a reverb are also shared by all tracks as sends in the mixer.
+The Ray-Traced Room Reverb simulates a room from its shape, size and materials, with two sources and
+a pair of microphones that can be moved in the floor plan. It is most realistic with `Mix` at 100% and
+some `Direct`, and as an addition to the dry sound without `Direct`.
 
 Adding one: [docs/EFFECTS.md](docs/EFFECTS.md).
+
+## Routing
+
+A bus is a strip in which signals are added together, with its own effects. `N` adds one. A new
+song has two: a delay and a reverb, which are shared by all tracks through sends.
+
+- **Several instruments in one effect:** set the output of the tracks to a bus with `O`, or with
+  `▸` at the end of the chain in the sound pane and below the faders in the mixer.
+- **A copy to a shared effect:** raise the send to its bus, in the mixer or the routing pane.
+- **Sidechain:** the compressors, the limiter, the gate, the sweep filter, the ring modulator and
+  the vocoder have a key input for the signal of other tracks or buses. It is set with `c` or `◂`
+  next to the effect, and can have several sources, which are added together. The presets
+  `Sidechain Pump` of the Stereo Compressor and `Sidechain Duck` of the Peak Limiter are made for
+  it. The key is taken before the fader, so it also works with a muted track.
+- **Meters:** the compressors, the limiter and the gate have meters for the input, the key input,
+  the output and the gain reduction, and a graph of them over the last 4 seconds. A click on the
+  meters resets the peaks.
+- **Vocoder:** the Channel Vocoder is placed on the track with the synthesizer, and the key input
+  is the voice, for example a track with the Formant Vocal Synth, or drums. `Carrier` exchanges the
+  two.
+
+The routing pane (`5`) has all connections in one table, with sources in rows and destinations in
+columns: `●` is an output, a bar is a send and `◆` is a key input. The master and the buses
+come first, followed by the key inputs, which are marked with `◂`.
+
+| | |
+|---|---|
+| Click, or `enter` | Connect or disconnect the output or key input |
+| Drag up or down, wheel, or `-` and `=` | Level of the send |
+| Right-click, or `backspace` | Disconnect |
+
+Feedback loops are not possible. With a solo, the buses after the soloed track are still heard.
 
 ## Tracks and devices
 
@@ -69,6 +143,27 @@ A track is moved by dragging its name, in the song pane or in the mixer. Effects
 dragging them in the sound pane. A right-click on a track or a device, or a click on `≡`, opens a
 menu to swap, move, duplicate or delete it; `\` opens the same menu. A double-click on a device
 swaps it for another one.
+
+### Notes with the mouse
+
+| | |
+|---|---|
+| Double-click | Add a note, or delete one. Dragging on from the second click sets its length |
+| Drag a note | Move it, along with all selected ones |
+| Drag its start or end | Resize |
+| Drag from an empty cell | Select |
+| `ctrl` and click | Add a note to the selection, or remove it |
+| `ctrl` and drag | Copy |
+| `alt` while dragging | Ignore the grid |
+| Right-drag | Erase |
+| Middle-drag | Move the view |
+| Wheel | Scroll; with `ctrl` zoom, with `alt` scroll in time |
+
+`B` turns on drawing: a click adds a note, or erases one, and a drag along a row of a drum kit
+fills it. `esc` during a drag reverts it. In the velocity lane, the bars of selected notes are moved
+together, and `ctrl` gives fine steps.
+
+`ctrl+c`, `ctrl+x` and `ctrl+v` copy, cut and paste notes, clips, drum pads and text.
 
 ### Graphs
 
@@ -79,8 +174,8 @@ them. The sliders below show the same settings.
 ### The drum editor
 
 In the Layered Drum Synth Kit, a click on a pad plays it and shows its settings. A right-click
-on a pad, or `P`, puts a sound from any kit on it; `{` and `}` go to the next pad, `y` and `p`
-copy and paste a pad, and `g` makes a random variation of it.
+on a pad, or `P`, puts a sound from any kit on it; `{` and `}` go to the next pad, `ctrl+c`
+and `ctrl+v` copy and paste a pad, and `g` makes a random variation of it.
 
 ## Files
 
@@ -97,6 +192,12 @@ sgtune render <song.sgtune> <out.wav>
 sgtune --devices
 ```
 
+## Finding problems
+
+`sgtune --log events.txt` writes every key, command and change to a file, with the time. Text that
+is typed in sgtune and the paths of opened files are included. The format and the rules for new
+lines are described in `src/log.rs`.
+
 ## Building
 
 On Linux the ALSA headers are needed (`alsa-lib-devel` or `libasound2-dev`), and at run time the
@@ -109,3 +210,7 @@ paths and timestamps are removed, and the script fails if any paths are left.
 ## License
 
 GPL-3.0-or-later. See [LICENSE](LICENSE).
+
+The room simulation in `src/fx/room_reverb/simulation.rs` is based on the Room Builder of
+[LSP Plugins](https://lsp-plug.in/), (C) Linux Studio Plugins Project and Vladimir Sadovnikov,
+LGPL-3.0-or-later.

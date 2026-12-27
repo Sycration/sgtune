@@ -41,7 +41,8 @@ pub const GRAPHS: &[Graph] = &[
         // The trough lies at half a period. The span of the rate is the slope at the default.
         Handle::new(Some("Rate"), Some("Depth"), |v| (0.5 / v.get("Rate"), 0.1 + 0.8 * (1.0 - v.get("Depth"))))
             .span(-0.33, -0.8),
-    ]),
+    ])
+    .now(|v, l, line| l.cycle(0, v.get("Rate")).into_iter().for_each(line)),
 ];
 
 /// The strike position as a fraction of the bar.

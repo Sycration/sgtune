@@ -32,6 +32,7 @@ pub struct Audio {
 
 impl Drop for Audio {
     fn drop(&mut self) {
+        log!(Audio, "close", name = self.name);
         if let Out::Timer(stop) = &self._out {
             stop.store(true, Relaxed);
         }
@@ -45,6 +46,7 @@ pub fn devices() -> Vec<String> {
 }
 
 pub fn open(opt: &Options) -> Audio {
+    log!(Audio, "open device", name = opt.device, buffer = opt.buffer, silent = opt.silent);
     if opt.silent {
         return timer(None);
     }
@@ -57,6 +59,7 @@ pub fn open(opt: &Options) -> Audio {
 }
 
 fn timer(problem: Option<String>) -> Audio {
+    log!(Audio, "open device", name = "no output", error = problem);
     let sr = 48000.0;
     let (mut engine, link) = pair(sr);
     let stop = Arc::new(AtomicBool::new(false));
@@ -105,11 +108,20 @@ fn stream(opt: &Options) -> Result<Audio, String> {
             SampleFormat::I24 => start::<cpal::I24>(&device, config, engine),
             SampleFormat::I32 => start::<i32>(&device, config, engine),
             SampleFormat::U8 => start::<u8>(&device, config, engine),
-            other => return Err(format!("the sample format {other} is not supported")),
+            other => {
+                log!(Audio, "open device", format = other, error = "unsupported sample format");
+                return Err(format!("the sample format {other} is not supported"));
+            }
         };
         match built {
-            Ok(s) => return Ok(Audio { _out: Out::Stream(s), link, sr, name, problem: None }),
-            Err(e) => last = e.to_string(),
+            Ok(s) => {
+                log!(Audio, "open device", name = name, sr = sr, format = format, buffer = buffer);
+                return Ok(Audio { _out: Out::Stream(s), link, sr, name, problem: None });
+            }
+            Err(e) => {
+                log!(Audio, "open device", buffer = buffer, error = e.to_string());
+                last = e.to_string()
+            }
         }
     }
     Err(last)
@@ -139,8 +151,13 @@ where
             ErrorKind::Xrun => {
                 on_error.xruns.fetch_add(1, Relaxed);
             }
-            ErrorKind::DeviceChanged | ErrorKind::RealtimeDenied => {}
-            _ => on_error.lost.store(true, Relaxed),
+            ErrorKind::DeviceChanged | ErrorKind::RealtimeDenied => {
+                log!(Audio, "error", error = e.to_string());
+            }
+            _ => {
+                log!(Audio, "lose device", error = e.to_string());
+                on_error.lost.store(true, Relaxed)
+            }
         },
         None,
     )?;

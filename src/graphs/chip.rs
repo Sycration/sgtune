@@ -1,7 +1,7 @@
 //! The wave, the stepped envelope, the arpeggio, the pitch sweep and the vibrato of the Chip
 //! Pulse Synth.
 
-use crate::graph::{ADSR, Graph, Handle, Look, View, adsr, wave};
+use crate::graph::{ADSR, Graph, Handle, Look, View, adsr, adsr_pos, wave};
 
 /// Duty of the four pulse waves, and the semitone offsets of the arpeggios, as in the sound.
 const DUTY: [f32; 4] = [0.125, 0.25, 0.5, 0.75];
@@ -24,16 +24,29 @@ pub const GRAPHS: &[Graph] = &[
             (v.norm("Attack") * ADSR[0] + v.norm("Decay") * ADSR[1] + ADSR[2] + v.norm("Release") * ADSR[3], 0.0)
         })
         .span(ADSR[3], 1.0),
-    ]),
+    ])
+    .now(|v, l, line| {
+        if let Some(at) = l.get(0) {
+            line(adsr_pos(v.norm("Attack"), v.norm("Decay"), v.norm("Release"), at));
+        }
+    }),
     Graph::new("Arp", arp, &[
         // The first step ends at 1 / rate; the rate range of 2 to 60 Hz is ln(30) of the axis.
         Handle::new(Some("Rate"), None, |v| (pos(1.0 / v.get("Rate") * 0.999), arp(v, pos(0.5 / v.get("Rate")))))
             .span(-LN_RATE / AXIS, 1.0),
-    ]),
+    ])
+    .now(|v, l, line| {
+        // The pattern is repeated, so that the line stays in the picture.
+        let turn = ARP[(v.get("Chord") as usize).min(4)].len() as f32 / v.get("Rate");
+        if let Some(t) = l.get(1).filter(|_| v.get("Chord") >= 1.0) {
+            line(pos(fold(t, 2.0, turn).max(0.01)));
+        }
+    }),
     Graph::new("Sweep", sweep, &[
         Handle::new(Some("Time"), None, |v| (pos_sweep(v.get("Time")), 0.5 + v.get("Amount") / 48.0)).span(LN_TIME / SWEEP_AXIS, 1.0),
         Handle::new(None, Some("Amount"), |v| (0.95, 0.5 + v.get("Amount") / 48.0)).span(1.0, 1.0),
-    ]),
+    ])
+    .now(|_, l, line| l.get(1).into_iter().for_each(|t| line(pos_sweep(t.max(0.005)).min(1.0)))),
     Graph::new("Vibrato", vibrato, &[
         Handle::new(Some("Delay"), Some("Depth"), |v| {
             let (rate, delay) = (v.get("Rate"), v.get("Delay"));
@@ -42,8 +55,18 @@ pub const GRAPHS: &[Graph] = &[
             (top / WINDOW, 0.5 + 0.45 * v.get("Depth") / 2.0)
         })
         .span(0.75, 0.45),
-    ]),
+    ])
+    .now(|v, l, line| {
+        if let Some(t) = l.get(1) {
+            line(fold(t, WINDOW, 1.0 / v.get("Rate")) / WINDOW);
+        }
+    }),
 ];
+
+/// A time after the end of the picture is moved back by whole periods.
+fn fold(t: f32, end: f32, period: f32) -> f32 {
+    if t < end { t } else { t - ((t - end) / period + 1.0).floor() * period }
+}
 
 /// A natural logarithm of the ratios of the ranges and of the axes.
 const LN_RATE: f32 = 3.401;

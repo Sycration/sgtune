@@ -13,12 +13,22 @@ pub const GRAPHS: &[Graph] = &[
         Handle::new(Some("timing.attack"), None, |v| (time_marks(v)[1], height(0.0))).span(0.18, 1.0),
         Handle::new(Some("timing.hold"), None, |v| (time_marks(v)[3], height(0.0))).span(0.2, 1.0),
         Handle::new(Some("timing.release"), None, |v| (time_marks(v)[4], height(v.get("level.range")))).span(0.28, 1.0),
-    ]),
+    ])
+    .now(|v, l, line| {
+        let [open, attack, off, hold, release] = time_marks(v);
+        if let Some(at) = l.get(2) {
+            let (from, to) = if at <= 1.0 { (open, attack) } else if at < 3.0 { (off, hold) } else { (hold, release) };
+            let part = if at <= 1.0 { at } else { at.fract() };
+            line(from + (to - from) * part);
+        }
+    }),
     Graph::new("Level", level, &[
         Handle::new(Some("Threshold"), None, |v| ((v.get("Threshold") - LOW) / -LOW, height(0.0))),
         Handle::new(None, Some("Range"), |v| (0.5 * close_pos(v), height(v.get("Range")))).span(1.0, 0.88),
         Handle::new(Some("Hysteresis"), None, |v| (close_pos(v), height(v.get("Range")))).span(-12.0 / -LOW, 1.0),
-    ]),
+    ])
+    .act(|_, _| height(0.0), |_, l| Some((1.0 - l.get(1)? / LOW, 1.0)))
+    .now(|_, l, line| l.get(1).into_iter().for_each(|level| line(1.0 - level / LOW))),
 ];
 
 /// The height of a gain in dB, with a margin at the bottom and the top.

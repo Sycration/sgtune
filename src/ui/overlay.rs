@@ -23,7 +23,7 @@ pub fn draw(app: &mut App, ui: &mut Ui) {
     }
     app.hits.push((area, Hit::Outside));
     match app.modal {
-        Modal::Help(_) => help(app, ui, area),
+        Modal::Help { .. } => help(app, ui, area),
         Modal::List { .. } => list(app, ui, area),
         Modal::Text { .. } => prompt(app, ui, area),
         Modal::Files(_) => super::browse::draw(app, ui, area),
@@ -113,40 +113,54 @@ fn prompt(app: &mut App, ui: &mut Ui, area: Rect) {
     ui.put(end, r.y + 2, "▏", t.accent);
 }
 
-fn help(app: &mut App, ui: &mut Ui, area: Rect) {
-    let t = ui.t;
-    let r = rect(2, 2, area.width - 4, area.height - 3);
-    frame(app, ui, r);
-    let mut lines: Vec<(bool, String, &str)> = vec![];
-    let mut last = "";
-    for b in BINDS.iter().filter(|b| !b.keys.is_empty()) {
-        if b.section != last {
-            if !last.is_empty() {
-                lines.push((true, String::new(), ""));
-            }
-            lines.push((true, String::new(), b.section));
-            last = b.section;
-        }
-        lines.push((false, b.keys.join(" "), b.name));
+/// The sections of the key overview, each with its keys and their descriptions.
+pub fn key_sections() -> Vec<(&'static str, Vec<(String, &'static str)>)> {
+    let mut out: Vec<(&str, Vec<(String, &str)>)> = vec![];
+    for part in BINDS.chunk_by(|a, b| a.section == b.section) {
+        let keys = part.iter().filter(|b| !b.keys.is_empty()).map(|b| (b.keys.join(" "), b.name));
+        out.push((part[0].section, keys.collect()));
     }
-    lines.push((true, String::new(), ""));
-    lines.push((true, String::new(), "Files"));
-    lines.extend(crate::browse::KEYS.iter().map(|k| (false, k.0.to_string(), k.1)));
-    let col_w = 52;
-    let cols = (r.width / col_w).max(1);
-    let h = r.height - 2;
-    let pages = (lines.len() as u16).div_ceil(h);
-    let Modal::Help(scroll) = &mut app.modal else { return };
-    *scroll = (*scroll).min(pages.saturating_sub(cols));
-    let from = *scroll as usize * h as usize;
-    for (i, (title, keys, name)) in lines.iter().enumerate().skip(from).take((cols * h) as usize) {
-        let i = (i - from) as u16;
-        let (x, y) = (r.x + 2 + i / h * col_w, r.y + 1 + i % h);
-        if *title {
-            ui.text(x, y, col_w - 2, name, t.accent);
-        } else {
-            ui.text(x, y, 17, keys, t.bright);
-            ui.text(x + 18, y, col_w - 20, name, t.text);
+    out.push(("Playing", vec![("z x".into(), "Octave down, up")]));
+    out.push(("Files", crate::browse::KEYS.iter().map(|k| (k.0.to_string(), k.1)).collect()));
+    out
+}
+
+/// The sections are on the left and the keys of the selected one on the right.
+fn help(app: &mut App, ui: &mut Ui, area: Rect) {
+    const SIDE: u16 = 14;
+    let t = ui.t;
+    let sections = key_sections();
+    let Modal::Help { sel, top } = &mut app.modal else { return };
+    let sel = *sel;
+    let lines = &sections[sel].1;
+    let rows = (lines.len().max(sections.len()) as u16).min(area.height - 5);
+    let more = lines.len().saturating_sub(rows as usize);
+    *top = (*top).min(more);
+    let top = *top;
+    let w = 70.min(area.width - 2);
+    let r = rect((area.width - w) / 2, 2, w, rows + 2);
+    frame(app, ui, r);
+
+    let first = (sel + 1).saturating_sub(rows as usize);
+    for (y, (i, s)) in (r.y + 1..r.bottom() - 1).zip(sections.iter().enumerate().skip(first)) {
+        let line = rect(r.x, y, SIDE, 1);
+        if i == sel {
+            ui.fill(line, t.accent);
         }
+        ui.text(r.x + 2, y, SIDE - 3, s.0, if i == sel { t.bg } else { t.text });
+        app.hits.push((line, Hit::Section(i)));
+    }
+
+    let x = r.x + SIDE + 2;
+    let keys_w = lines.iter().map(|l| l.0.chars().count()).max().unwrap_or(0) as u16 + 2;
+    for (y, (keys, name)) in (r.y + 1..r.bottom() - 1).zip(lines.iter().skip(top)) {
+        ui.text(x, y, keys_w, keys, t.bright);
+        ui.text(x + keys_w, y, (r.right() - 2).saturating_sub(x + keys_w), name, t.text);
+    }
+    if top > 0 {
+        ui.put(r.right() - 1, r.y + 1, "▴", t.accent);
+    }
+    if top < more {
+        ui.put(r.right() - 1, r.bottom() - 2, "▾", t.accent);
     }
 }

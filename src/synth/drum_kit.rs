@@ -2,8 +2,10 @@
 
 use std::collections::BTreeMap;
 
+use super::cymbal::{Cymbal, Hit, Metal};
 use super::{Info, Pad, Synth};
 use crate::dsp::{OnePole, Rng, Svf, SvfK, blep, sin1, tanh, wrap};
+use crate::live::Report;
 use crate::params::{Curve::*, Defs, Smooth, Unit, p, pct, secs};
 
 const PARAMS: Defs = &[
@@ -20,8 +22,8 @@ const PARAMS: Defs = &[
     secs("Clap", "Decay", 0.05, 1.0, 0.22),
     pct("Clap", "Level", 0.65),
     pct("Hats", "Tone", 0.5),
-    secs("Hats", "Closed", 0.015, 0.3, 0.05),
-    secs("Hats", "Open", 0.08, 1.5, 0.35),
+    secs("Hats", "Closed", 0.015, 0.3, 0.09),
+    secs("Hats", "Open", 0.08, 1.5, 0.5),
     pct("Hats", "Level", 0.55),
     p("Toms", "Tune", 0.5, 2.0, 1.0, Exp, Unit::None),
     secs("Toms", "Decay", 0.08, 1.2, 0.32),
@@ -35,26 +37,25 @@ const PARAMS: Defs = &[
     p("Bell", "Tune", 250.0, 1250.0, 562.0, Exp, Unit::Hz),
     secs("Bell", "Decay", 0.04, 2.0, 0.14 * 2.2),
     pct("Bell", "Level", 0.55),
-    p("Crash", "Tone", 1500.0, 9000.0, 3800.0, Exp, Unit::Hz),
-    secs("Crash", "Decay", 0.3, 5.0, 1.8),
+    p("Crash", "Tone", 100.0, 8000.0, 250.0, Exp, Unit::Hz),
+    secs("Crash", "Decay", 0.3, 5.0, 2.8),
     pct("Crash", "Level", 0.5),
     pct("Bus", "Drive", 0.15),
 ];
 
 pub static INFO: Info = Info {
     name: "Analog Drum Kit",
-    about: "twelve synthesized pads",
     params: PARAMS,
     presets: &[
         ("Clean Room", &[]),
         ("Long Boom", &[
             ("kick.tune", 41.0), ("kick.decay", 1.3), ("kick.punch", 0.35), ("kick.click", 0.12),
-            ("snare.snap", 0.75), ("snare.tune", 170.0), ("hats.tone", 0.65), ("hats.closed", 0.035),
+            ("snare.snap", 0.75), ("snare.tune", 170.0), ("hats.tone", 0.65), ("hats.closed", 0.07),
             ("clap.decay", 0.35),
         ]),
         ("Warehouse", &[
             ("kick.tune", 50.0), ("kick.punch", 0.75), ("kick.decay", 0.34), ("kick.click", 0.6),
-            ("snare.decay", 0.14), ("hats.tone", 0.7), ("hats.open", 0.24), ("bus.drive", 0.55),
+            ("snare.decay", 0.14), ("hats.tone", 0.7), ("hats.open", 0.36), ("bus.drive", 0.55),
         ]),
         ("Dusty Tape", &[
             ("kick.tune", 55.0), ("kick.decay", 0.25), ("kick.click", 0.1), ("snare.tune", 205.0),
@@ -63,7 +64,7 @@ pub static INFO: Info = Info {
         ]),
         ("Pocket Toy", &[
             ("kick.tune", 72.0), ("kick.decay", 0.13), ("kick.punch", 0.9), ("snare.tune", 290.0),
-            ("snare.decay", 0.08), ("toms.tune", 1.7), ("toms.decay", 0.14), ("hats.closed", 0.02),
+            ("snare.decay", 0.08), ("toms.tune", 1.7), ("toms.decay", 0.14), ("hats.closed", 0.04),
             ("hats.tone", 0.9), ("rim.decay", 0.06 * 0.35),
             ("shaker.decay", 0.06 * 0.8), ("bell.decay", 0.06 * 2.2),
         ]),
@@ -98,16 +99,16 @@ pub fn upgrade(v: &mut BTreeMap<String, f32>) {
     }
 }
 
-const KICK: usize = 0;
-const RIM: usize = 1;
-const SNARE: usize = 2;
-const CLAP: usize = 3;
-const HAT: usize = 4;
-const OPEN: usize = 5;
-const SHAKER: usize = 6;
-const BELL: usize = 7;
-const TOM: usize = 8;
-const CRASH: usize = 11;
+pub const KICK: usize = 0;
+pub const RIM: usize = 1;
+pub const SNARE: usize = 2;
+pub const CLAP: usize = 3;
+pub const HAT: usize = 4;
+pub const OPEN: usize = 5;
+pub const SHAKER: usize = 6;
+pub const BELL: usize = 7;
+pub const TOM: usize = 8;
+pub const CRASH: usize = 11;
 /// Pan position of each pad, from -1 to 1.
 const PAN: [f32; 12] = [0.0, 0.25, 0.0, -0.08, 0.22, 0.22, -0.35, 0.4, -0.4, 0.0, 0.38, -0.25];
 /// Inharmonic square frequencies for the metallic pads.
@@ -135,8 +136,10 @@ struct DrumKit {
     metal: [f32; 6],
     snare_f: Svf,
     clap_f: Svf,
-    hat_f: [Svf; 2],
-    crash_f: Svf,
+    hat_f: [[Svf; 2]; 2],
+    hat_cut: [OnePole; 2],
+    crash: Box<Cymbal>,
+    crash_f: [Svf; 2],
     shaker_f: Svf,
     bell_f: Svf,
     dc: [OnePole; 2],
@@ -154,7 +157,9 @@ impl DrumKit {
             snare_f: Svf::default(),
             clap_f: Svf::default(),
             hat_f: Default::default(),
-            crash_f: Svf::default(),
+            hat_cut: Default::default(),
+            crash: Cymbal::new(),
+            crash_f: Default::default(),
             shaker_f: Svf::default(),
             bell_f: Svf::default(),
             dc: Default::default(),
@@ -171,11 +176,19 @@ impl Synth for DrumKit {
     fn note_on(&mut self, pitch: u8, vel: f32) {
         let Some(i) = INFO.pads.iter().position(|p| p.pitch == pitch) else { return };
         let d = &mut self.d[i];
+        let gain = 0.15 + 0.85 * vel * vel;
+        if i == CRASH {
+            // The crash rings on when it is hit again, at the level that it had.
+            let decay = self.par.now[29];
+            let keep = if d.on { d.vel / gain } else { 0.0 };
+            self.crash.hit(Metal::Crash, &Hit { pitch: 1.0, decay, outer: f32::INFINITY, force: vel, keep }, self.sr);
+            d.last = 0.0;
+        }
         d.ghost += d.last;
         d.last = 0.0;
         d.t = 0.0;
         d.on = true;
-        d.vel = 0.15 + 0.85 * vel * vel;
+        d.vel = gain;
         d.env = 1.0;
         d.noise = 1.0;
         d.phase = [0.0; 2];
@@ -201,7 +214,7 @@ impl Synth for DrumKit {
             }
             self.tick = (self.tick + 1) % 32;
             let v = &self.par.now;
-            let any_metal = [HAT, OPEN, CRASH].iter().any(|i| self.d[*i].on);
+            let any_metal = [HAT, OPEN].iter().any(|i| self.d[*i].on);
             let n = self.rng.bi();
             let mut metal = 0.0;
             if any_metal {
@@ -217,7 +230,7 @@ impl Synth for DrumKit {
                 if !d.on && d.ghost.abs() < 1e-5 {
                     continue;
                 }
-                let mut s = 0.0;
+                let (mut s, mut side) = (0.0, 0.0);
                 if d.on {
                     let t = d.t;
                     let mut tone = |k: usize, hz: f32| {
@@ -250,10 +263,15 @@ impl Synth for DrumKit {
                             (self.clap_f.run(n, &k).1 * e * 1.8, v[10], v[11])
                         }
                         HAT | OPEN => {
+                            // Two bands, as in the circuits of analog drum machines, and a short
+                            // burst of noise for the stick.
                             let f = &mut self.hat_f[i - HAT];
-                            let k = SvfK::new(5200.0 + v[12] * 4500.0, 0.2, sr);
-                            let s = f.run(metal * 0.8 + n * 0.35, &k).2;
-                            (s * d.env * 2.6, if i == HAT { v[13] } else { v[14] }, v[15])
+                            let x = metal + n * (0.45 + 0.6 * (-t * 180.0).exp());
+                            let x = self.hat_cut[i - HAT].hp(x, OnePole::coef(3000.0, sr));
+                            let scale = (v[12] - 0.5).exp2();
+                            let low = f[0].run(x, &SvfK::new(3440.0 * scale, 0.1, sr)).1;
+                            let high = f[1].run(x, &SvfK::new(7100.0 * scale, 0.12, sr)).1;
+                            ((low * 0.5 + high) * d.env * 2.4, if i == HAT { v[13] } else { v[14] }, v[15])
                         }
                         SHAKER => {
                             let k = SvfK::new(v[22], 0.4, sr);
@@ -271,8 +289,11 @@ impl Synth for DrumKit {
                         }
                         CRASH => {
                             let k = SvfK::new(v[28], 0.05, sr);
-                            let s = self.crash_f.run(metal * 0.5 + n * 0.5, &k).2;
-                            (s * d.env, v[29], v[30])
+                            let [a, b] = self.crash.next(&mut self.rng);
+                            let [f, g] = &mut self.crash_f;
+                            let (a, b) = (f.run(a, &k).2, g.run(b, &k).2);
+                            side = (a - b) * 0.38;
+                            ((a + b) * 0.38, v[29], v[30])
                         }
                         _ => {
                             let hz = [82.0, 118.0, 165.0][i - TOM] * v[16];
@@ -283,6 +304,7 @@ impl Synth for DrumKit {
                     d.env *= decay(rate);
                     d.t += dt;
                     s = sound * level * level * d.vel;
+                    side *= level * level * d.vel;
                     d.last = s;
                     d.on = d.env > 1e-4 || d.t < 0.04;
                     if !d.on {
@@ -291,14 +313,21 @@ impl Synth for DrumKit {
                 }
                 d.ghost *= fade;
                 s += d.ghost;
-                x += s * (1.0 - PAN[i].max(0.0));
-                y += s * (1.0 + PAN[i].min(0.0));
+                x += (s + side) * (1.0 - PAN[i].max(0.0));
+                y += (s - side) * (1.0 + PAN[i].min(0.0));
             }
             let g = 1.0 + v[31] * v[31] * 9.0;
             let back = 0.85 / (1.0 + v[31] * 1.6);
             let k = OnePole::coef(12.0, sr);
             *l = self.dc[0].hp(tanh(x * g * 1.3) * back, k);
             *r = self.dc[1].hp(tanh(y * g * 1.3) * back, k);
+        }
+    }
+
+    // The time since the hit in seconds for each pad that sounds.
+    fn live(&self, out: &mut Report) {
+        for (o, d) in out.iter_mut().zip(&self.d).filter(|(_, d)| d.on) {
+            *o = d.t;
         }
     }
 }

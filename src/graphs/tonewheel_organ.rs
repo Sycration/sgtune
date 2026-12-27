@@ -1,6 +1,7 @@
 //! The drawbars of the Drawbar Tonewheel Organ, the percussion decay, the preamp and the tone.
 
-use crate::graph::{Graph, Handle, Look, View, filter_gain, gain_pos, hz_at, hz_pos, Pass};
+use crate::graph::{Graph, Handle, Look, View, filter_gain, gain_pos, hz_at, hz_pos, Pass, sine};
+use crate::lfo_graph;
 
 /// A drawbar from 0 to 8 as a bar. Its height is the position, as on a real drawbar.
 macro_rules! bar {
@@ -30,7 +31,15 @@ pub const GRAPHS: &[Graph] = &[
         Handle::new(Some("Decay"), None, |v| ((0.15 * v.get("Decay") / 0.01).ln() / 5.704, 0.45 * v.get("Level"))).span(0.596, 1.0),
         Handle::new(None, Some("Level"), |v| (0.02, 0.9 * v.get("Level") * (-4.6 * time(0.02) / v.get("Decay")).exp())).span(1.0, 0.9),
     ])
-    .look(Look::Area),
+    .look(Look::Area)
+    .now(|v, l, line| {
+        if let Some(level) = l.get(0) {
+            // The time after which the level is reached.
+            let t = -v.get("Decay") * level.clamp(1e-6, 1.0).ln() / 4.6;
+            line((t.max(0.01) / 0.01).ln() / 5.704);
+        }
+    }),
+    lfo_graph!("Scanner", 1, "Rate", |v: &View| v.norm("Depth"), ["Depth"], sine),
     Graph::new("Preamp", drive, &[
         Handle::new(None, Some("Drive"), |v| (0.55, drive(v, 0.55))).span(1.0, 0.05),
     ]),

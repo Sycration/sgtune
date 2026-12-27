@@ -9,13 +9,18 @@ The reference for each item is the rustdoc in [`src/fx/mod.rs`](../src/fx/mod.rs
 ## Signal flow
 
 ```
- track 1:  instrument → effect → effect → … → strip ─┬──────────────▶ + → effect → … → level → limiter
- track 2:  instrument → effect → …          → strip ─┤                ▲   (master chain)       (fixed)
-                                                     └ amounts → delay → reverb
-                                                                   (sends)
+ track:  instrument → effect → effect → … ─┬→ strip ─┬→ output ─▶ master or bus
+                                           │         └→ sends ──▶ buses
+                                           └→ keys of other effects
+
+ bus:    + → effect → … ─┬→ strip ──▶ output, sends
+                         └→ keys of other effects
+
+ master: + → effect → … → level → limiter (fixed)
 ```
 
-The two sends are ordinary effects with `Mix` at 100%. The limiter is not in the effect list; it
+Buses are described in [`src/routing.rs`](../src/routing.rs). An effect on a bus that only receives
+sends has its `Mix` at 100%, which is set by the app. The limiter is not in the effect list; it
 is always last, so the output cannot clip.
 
 ## The contract of `Effect`
@@ -23,7 +28,7 @@ is always last, so the output cannot clip.
 | Method | Called | Must hold |
 |---|---|---|
 | `set_params(v, jump)` | Once before the first block with `jump = true`, then after any edit of the song | One in-range value per table entry. Cheap, and without a break in the sound |
-| `process(l, r, ctx)` | For each block of 1 to 64 frames | The signal is changed in place. `ctx` has the tempo |
+| `process(l, r, ctx)` | For each block of 1 to 64 frames | The signal is changed in place. `ctx` has the tempo and the key input |
 | `reset()` | After a bypass | All signal memory is cleared, parameters are kept |
 
 All methods are called on the audio thread, so the real-time rules for instruments apply: no
@@ -33,6 +38,59 @@ allocation, locks, system calls, panics or unbounded loops. `reset` can overwrit
 - The dry signal must not be delayed, since latency is not compensated.
 - Bypass is done by the engine with a crossfade of 10 ms. It needs no parameter.
 - A dry/wet balance is a parameter with the name `Mix`. At 0 the signal is unchanged.
+
+## Key inputs
+
+An effect with `keyed: true` can be controlled by other tracks and buses, as in sidechain
+compression. The control signal, the sum of all that are connected, is read with `ctx.key(i, own)`, where `i` is the frame within the
+block and `own` is the input at that frame, which is returned while nothing is connected:
+
+```rust
+for (i, (l, r)) in l[at..at + n].iter_mut().zip(&mut r[at..at + n]).enumerate() {
+    let key = ctx.key(at + i, (*l, *r));
+    let level = key.0.abs().max(key.1.abs());
+    // …
+}
+```
+
+The rest is done by the app: the button in the device chain, the column in the routing pane, the
+order of processing and the song file. The use of the key has to match `keyed`, which is tested.
+
+## Long computations
+
+What takes longer than a block is not done on the audio thread. In
+[`src/fx/room_reverb.rs`](../src/fx/room_reverb.rs), the impulse responses of the room are computed
+
+- in `set_params` with `jump = true`, which is called on the UI thread, so an export has the right
+  room from the first sample;
+- on a thread of the instance after later changes. The settings, the results and the old buffers
+  are passed through lock-free queues, and the thread ends when the instance is dropped.
+
+## Displays
+
+The Oscilloscope / Vectorscope and the Spectrum Analyzer do not change the signal. They are drawn in
+[`src/ui/scope.rs`](../src/ui/scope.rs) and [`src/ui/spectrum.rs`](../src/ui/spectrum.rs) with the
+samples at their place in the chain, which are recorded by the engine while the effect is shown.
+
+## Activity and meters
+
+As for instruments, the optional method `live` reports values for
+[lines in the graphs](INSTRUMENTS.md#activity-in-graphs).
+
+A graph of the output over the input can be filled where the effect is active. `rest` is the curve
+of an unchanged signal, and `span` the part of the horizontal axis that is filled:
+
+```rust
+.act(|v, x| rest(v, x), |v, live| Some((0.0, 1.0 - live.key() / LOW)))
+```
+
+`live.input()` is the level at the input in dB, `live.side()` that of the key input if one is
+connected, and `live.key()` the one of both by which the effect is controlled.
+
+With `reductions` above 0 in `FxInfo`, meters for the input, the key input, the output and the gain
+reduction are shown. The first `reductions` values of the report are the present reductions in dB,
+one per band, as positive numbers. The levels are measured by the engine. A graph of the last seconds
+is shown in place of the pictures of the sound.
 
 ## A complete example
 
@@ -52,7 +110,8 @@ const PARAMS: Defs = &[
 
 pub static INFO: FxInfo = FxInfo {
     name: "Sine Tremolo",
-    about: "pulsing level",
+    keyed: false,
+    reductions: 0,
     params: PARAMS,
     presets: &[("Slow", &[("tremolo.rate", 2.0)]), ("Fast", &[("tremolo.rate", 9.0)])],
     graphs: &[],

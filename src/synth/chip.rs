@@ -12,6 +12,7 @@
 
 use super::{Info, Mode, Poly, Synth, Voice};
 use crate::dsp::{Env, EnvRates, OnePole, osc, pitch_hz, sin1, wrap};
+use crate::live::Report;
 use crate::params::{Curve::*, Defs, Smooth, Unit, choice, p, pct, secs};
 
 /// Frames between updates of modulation, envelope rates and smoothed parameters.
@@ -69,7 +70,6 @@ const PARAMS: Defs = &[
 
 pub static INFO: Info = Info {
     name: "Chip Pulse Synth",
-    about: "pulse, triangle, noise, arpeggio",
     params: PARAMS,
     presets: &[
         ("Square Lead", &[("vibrato.depth", 0.3), ("vibrato.delay", 0.3), ("env.sustain", 0.85), ("voice.mode", 2.0)]),
@@ -246,6 +246,13 @@ impl Synth for Chip {
             self.tick = (self.tick + n) % CTRL;
             self.voices(&mut l[at..at + n], &mut r[at..at + n], ctl);
             at += n;
+        }
+    }
+
+    // The envelope, and the time since the start of the note in seconds.
+    fn live(&self, out: &mut Report) {
+        if let Some(vo) = self.poly.latest() {
+            (out[0], out[1]) = (vo.amp.at(self.par.now[SUSTAIN]), vo.age);
         }
     }
 }

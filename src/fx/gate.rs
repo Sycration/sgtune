@@ -10,6 +10,7 @@
 
 use super::{Control, Ctx, Effect, FxInfo};
 use crate::dsp::{OnePole, db};
+use crate::live::Report;
 use crate::params::{Curve::*, Defs, Unit, choice, p, secs};
 
 const PARAMS: Defs = &[
@@ -25,7 +26,8 @@ const PARAMS: Defs = &[
 
 pub static INFO: FxInfo = FxInfo {
     name: "Noise Gate",
-    about: "silences quiet passages",
+    keyed: true,
+    reductions: 1,
     params: PARAMS,
     presets: &[
         ("Tidy Gate", &[]),
@@ -110,7 +112,7 @@ impl Effect for Gate {
         self.ctl.par.set(v, jump);
     }
 
-    fn process(&mut self, l: &mut [f32], r: &mut [f32], _: &Ctx) {
+    fn process(&mut self, l: &mut [f32], r: &mut [f32], ctx: &Ctx) {
         let mut at = 0;
         while at < l.len() {
             let n = self.ctl.advance(l.len() - at);
@@ -128,9 +130,10 @@ impl Effect for Gate {
                 self.gain = floor;
                 self.primed = true;
             }
-            for (l, r) in l[at..at + n].iter_mut().zip(&mut r[at..at + n]) {
-                let kl = self.hp[0].hp(*l, k_hp);
-                let kr = self.hp[1].hp(*r, k_hp);
+            for (i, (l, r)) in l[at..at + n].iter_mut().zip(&mut r[at..at + n]).enumerate() {
+                let key = ctx.key(at + i, (*l, *r));
+                let kl = self.hp[0].hp(key.0, k_hp);
+                let kr = self.hp[1].hp(key.1, k_hp);
                 let level = if rms {
                     self.ms += (0.5 * (kl * kl + kr * kr) - self.ms) * self.follow_k;
                     self.ms.sqrt() * std::f32::consts::SQRT_2
@@ -175,5 +178,22 @@ impl Effect for Gate {
         self.open = false;
         self.hold_left = 0.0;
         self.primed = false;
+    }
+
+    // The reduction, the level of the detector in dB, and the position in the course of the gain:
+    // 0 to 1 is the attack, 2 to 3 the hold and 3 to 4 the release.
+    fn live(&self, out: &mut Report) {
+        let v = &self.ctl.par.now;
+        let gain = 20.0 * self.gain.max(1e-6).log10();
+        let fallen = (gain / v[2].min(-0.1)).clamp(0.0, 1.0);
+        let level = if v[7] >= 0.5 { (self.ms * 2.0).sqrt() } else { self.peak };
+        out[0] = if self.primed { -gain } else { 0.0 };
+        out[1] = 20.0 * level.max(1e-6).log10();
+        let hold = 1.0 - self.hold_left / (v[4] * self.sr).max(1.0);
+        if self.open {
+            out[2] = if self.gain < 1.0 { 1.0 - fallen } else if hold > 0.0 { 2.0 + hold } else { 1.0 };
+        } else if self.primed && fallen < 1.0 {
+            out[2] = 3.0 + fallen;
+        }
     }
 }

@@ -2,6 +2,7 @@
 
 use super::{Control, Ctx, Effect, FxInfo};
 use crate::dsp::{Ring, sin1};
+use crate::live::Report;
 use crate::params::{Curve::*, Defs, Unit, p, pct};
 
 const PARAMS: Defs = &[
@@ -14,7 +15,8 @@ const PARAMS: Defs = &[
 
 pub static INFO: FxInfo = FxInfo {
     name: "Stereo Chorus",
-    about: "chorus to flanger",
+    keyed: false,
+    reductions: 0,
     params: PARAMS,
     presets: &[
         ("Wide", &[]),
@@ -71,5 +73,10 @@ impl Effect for Chorus {
 
     fn reset(&mut self) {
         self.lines.iter_mut().for_each(Ring::clear);
+    }
+
+    // The phase of the first copy on the left.
+    fn live(&self, out: &mut Report) {
+        out[0] = self.phase;
     }
 }

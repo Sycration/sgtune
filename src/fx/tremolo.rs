@@ -11,6 +11,7 @@
 
 use super::{Control, Ctx, Effect, FxInfo};
 use crate::dsp::{OnePole, sin1};
+use crate::live::Report;
 use crate::params::{Curve::*, Defs, Unit, choice, p, pct};
 
 const SYNC: &[&str] = &["Free", "1/1", "1/2", "1/4", "1/8", "1/16", "1/4.", "1/8.", "1/8T", "1/16T"];
@@ -30,7 +31,8 @@ const PARAMS: Defs = &[
 
 pub static INFO: FxInfo = FxInfo {
     name: "Tremolo Auto-Panner",
-    about: "pulsing level or pan",
+    keyed: false,
+    reductions: 0,
     params: PARAMS,
     presets: &[
         ("Amp Shimmer", &[("rate.rate", 5.0), ("shape.depth", 0.6)]),
@@ -142,5 +144,10 @@ impl Effect for Tremolo {
 
     fn reset(&mut self) {
         self.primed = false;
+    }
+
+    // The phase of the wave.
+    fn live(&self, out: &mut Report) {
+        out[0] = self.phase;
     }
 }

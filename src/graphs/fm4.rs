@@ -1,7 +1,8 @@
 //! The resulting wave of the four operators, their envelopes and the output envelope of the 4-Op FM.
 
 use crate::dsp::sin1;
-use crate::graph::{ADSR, Graph, Handle, Look, View, adsr};
+use crate::graph::{ADSR, Graph, Handle, Look, View, adsr, adsr_pos, sine};
+use crate::lfo_graph;
 
 /// The handle of the level, at the left of the panel of the operator.
 macro_rules! op_level {
@@ -45,12 +46,27 @@ pub const GRAPHS: &[Graph] = &[
         op_level!("op_d", 3),
         op_decay!("op_d", 3),
     ])
-    .look(Look::Area),
+    .look(Look::Area)
+    .now(|v, l, line| {
+        for op in (0..4).filter(|op| v.get(&id(*op, "level")) > 0.0) {
+            if let Some(at) = l.get(1 + op) {
+                // The decay lasts for 1.6 times the parameter.
+                let t = 1.6 * v.get(&id(op, "decay")) * (at - 1.0).clamp(0.0, 1.0);
+                line((op as f32 + ((t.max(T0) / T0).ln() / TLEN).min(0.94)) * 0.25);
+            }
+        }
+    }),
     Graph::new("Env", gate, &[
         Handle::new(Some("Attack"), None, |v| (v.norm("Attack") * ADSR[0], 0.94)).span(ADSR[0], 1.0),
         Handle::new(Some("Release"), None, |v| (v.norm("Attack") * ADSR[0] + ADSR[2] + v.norm("Release") * ADSR[3], 0.0))
             .span(ADSR[3], 1.0),
-    ]),
+    ])
+    .now(|v, l, line| {
+        if let Some(at) = l.get(0) {
+            line(adsr_pos(v.norm("Attack"), 0.0, v.norm("Release"), at));
+        }
+    }),
+    lfo_graph!("Trem", 5, "Rate", |v: &View| v.norm("Depth"), ["Depth"], sine),
 ];
 
 const RATIO: [f32; 12] = [0.5, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 11.0, 14.0];

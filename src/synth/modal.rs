@@ -25,6 +25,7 @@
 
 use super::{Info, Poly, Synth, Voice};
 use crate::dsp::{pitch_hz, sin1};
+use crate::live::Report;
 use crate::params::{Curve::*, Defs, Smooth, Unit, choice, p, pct, secs};
 use std::f32::consts::{PI, TAU};
 
@@ -52,7 +53,6 @@ const PARAMS: Defs = &[
 
 pub static INFO: Info = Info {
     name: "Modal Mallet Percussion",
-    about: "bars, bells, plates",
     params: PARAMS,
     presets: &[
         ("Warm Marimba", &[]),
@@ -352,6 +352,13 @@ impl Synth for Modal {
             self.tick = (self.tick + n) % CTRL;
             self.voices(&mut l[at..at + n], &mut r[at..at + n]);
             at += n;
+        }
+    }
+
+    // The phase of the motor.
+    fn live(&self, out: &mut Report) {
+        if self.par.now[10] > 0.0 {
+            out[0] = self.lfo;
         }
     }
 }

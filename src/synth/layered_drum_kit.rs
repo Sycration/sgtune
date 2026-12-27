@@ -25,9 +25,11 @@
 //! The table has [`N`] entries for every pad, followed by those of the whole kit. Each group is
 //! named after its pad ("Kick Tone"), so the sound pane shows one pad at a time.
 
+use super::cymbal::{self, Cymbal};
 use super::{Info, Pad, Synth};
 use crate::dsp::{OnePole, Ring, Rng, Svf, SvfK, blep, sin1, tanh, wrap};
 use crate::graph::{Graph, Handle, View};
+use crate::live::{Live, Report};
 use crate::params::{Curve::*, Defs, ParamDef, Smooth, Unit, choice, p, pct, secs};
 
 // The parameters of a pad, in table order.
@@ -88,7 +90,7 @@ const PAD: [ParamDef; N] = [
     secs("Tone", "Decay", 0.01, 8.0, 0.3),
     bi("Tone", "Curve", Unit::Pct, 1.0),
     pct("Noise", "Level", 0.0),
-    choice("Noise", "Source", &["White", "Metal", "Cymbal", "Dust", "Digital"], 0),
+    choice("Noise", "Source", &["White", "Metal", "Crash", "Dust", "Digital", "Ride", "Hats"], 0),
     p("Noise", "Pitch", 0.25, 4.0, 1.0, Exp, Unit::None),
     choice("Noise", "Filter", &["Low", "Band", "High"], 2),
     p("Noise", "Freq", 80.0, 16000.0, 5000.0, Exp, Unit::Hz),
@@ -174,24 +176,24 @@ pads! {
         0.25 -0.25 0.0 0.18 0.65 -0.08 0.6 0.0 0.8;
     "Hat" 42
         0.0 400.0 0.0 0.01 0.0 0.0 0.0 0.0 0.0 1.5 0.05 0.0
-        0.8 1.0 1.0 2.0 6300.0 0.15 0.0 0.0 0.085 0.2 1.0 0.01
+        0.8 6.0 1.0 2.0 700.0 0.0 0.0 0.0 0.16 0.0 1.0 0.01
         0.15 9000.0
-        0.0 -0.12 0.0 0.02 0.4 0.18 0.8 2.0 1.0;
+        0.0 0.0 0.0 0.02 0.4 0.18 0.8 2.0 0.548;
     "Pedal" 44
         0.0 400.0 0.0 0.01 0.0 0.0 0.0 0.0 0.0 1.5 0.05 0.0
-        0.8 1.0 0.85 2.0 5000.0 0.15 -4.0 0.004 0.12 0.35 1.0 0.01
+        0.8 6.0 0.88 2.0 500.0 0.0 0.0 0.004 0.15 0.15 1.0 0.01
         0.0 6000.0
-        0.0 -0.12 0.0 0.04 0.4 0.18 0.8 2.0 0.716;
+        0.0 0.0 0.0 0.04 0.4 0.18 0.8 2.0 0.484;
     "Open" 46
         0.0 400.0 0.0 0.01 0.0 0.0 0.0 0.0 0.0 1.5 0.05 0.0
-        0.8 1.0 1.0 2.0 6000.0 0.15 0.0 0.0 0.55 0.25 1.0 0.01
+        0.8 6.0 1.0 2.0 500.0 0.0 0.0 0.0 0.7 0.0 1.0 0.01
         0.12 9000.0
-        0.0 -0.12 0.0 0.05 0.55 0.18 0.7 2.0 0.923;
+        0.0 0.0 0.0 0.05 0.55 0.18 0.7 2.0 0.474;
     "Shaker" 70
         0.0 400.0 0.0 0.01 0.0 0.0 0.0 0.0 0.0 1.5 0.05 0.0
         0.9 0.0 1.0 1.0 6800.0 0.35 0.0 0.018 0.09 0.1 1.0 0.01
         0.0 6000.0
-        0.0 -0.08 0.0 0.08 0.4 -0.35 0.8 0.0 0.638;
+        0.0 -0.08 0.0 0.08 0.4 -0.35 0.8 0.0 0.657;
     "Bell" 56
         0.8 562.0 0.0 0.01 0.0 0.45 0.8 3.0 0.0 1.5 0.45 -0.35
         0.0 0.0 1.0 1.0 3000.0 0.3 0.0 0.0 0.05 0.0 1.0 0.01
@@ -213,15 +215,15 @@ pads! {
         0.25 2300.0
         0.15 0.0 0.0 0.12 0.4 0.38 0.8 0.0 0.828;
     "Ride" 51
-        0.22 510.0 0.0 0.01 0.0 0.0 0.9 3.0 0.25 3.4 1.4 -0.2
-        0.6 2.0 1.0 2.0 4500.0 0.1 0.0 0.0 2.0 -0.2 1.0 0.01
-        0.4 5500.0
-        0.0 -0.15 0.0 0.05 0.6 0.3 0.8 0.0 0.634;
+        0.0 510.0 0.0 0.01 0.0 0.0 0.9 3.0 0.0 1.5 1.4 -0.2
+        0.8 5.0 1.0 2.0 300.0 0.0 0.0 0.0 2.6 -0.15 1.0 0.01
+        0.25 4500.0
+        0.0 0.0 0.0 0.05 0.6 0.3 0.8 0.0 0.43;
     "Crash" 49
         0.0 400.0 0.0 0.01 0.0 0.0 0.0 0.0 0.0 1.5 0.5 0.0
-        0.9 2.0 0.9 2.0 2100.0 0.05 6.0 0.0 2.4 -0.1 1.0 0.01
-        0.2 4000.0
-        0.0 -0.25 0.0 0.1 0.8 -0.25 0.7 0.0 0.745;
+        0.9 2.0 1.0 2.0 200.0 0.0 0.0 0.0 3.2 -0.05 1.0 0.01
+        0.1 3000.0
+        0.0 0.0 0.0 0.1 0.8 -0.25 0.7 0.0 0.62;
 }
 
 const TOTAL: usize = PADS * N + KIT.len();
@@ -247,7 +249,6 @@ static PARAMS: [ParamDef; TOTAL] = TABLE;
 
 pub static INFO: Info = Info {
     name: "Layered Drum Synth Kit",
-    about: "sixteen deep pads",
     params: &PARAMS as Defs,
     presets: super::layered_drum_presets::PRESETS,
     pads: &PAD_LIST,
@@ -299,6 +300,13 @@ fn response(v: &View, x: f32) -> f32 {
     0.6 + a.max(1e-6).log10() * 0.4
 }
 
+/// The line at the time since the hit of the selected pad.
+fn since_hit(_: &View, l: &Live, line: &mut dyn FnMut(f32)) {
+    if let Some(t) = l.get(l.pad) {
+        line(time_at(t).clamp(0.0, 1.0));
+    }
+}
+
 const GRAPHS: &[Graph] = &[
     // Pitch over time, from 20 Hz to 8 kHz.
     Graph::new(
@@ -318,7 +326,8 @@ const GRAPHS: &[Graph] = &[
                 (0.0, ((v[TUNE] / 20.0).ln() + (v[SWEEP] + v[SNAP]) / 12.0 * 2f32.ln()) / 400f32.ln())
             }),
         ],
-    ),
+    )
+    .now(since_hit),
     // Level over time.
     Graph::new(
         "Tone",
@@ -330,7 +339,8 @@ const GRAPHS: &[Graph] = &[
             }),
             Handle::new(None, Some("Level"), |v| (0.0, height(v[T_LEVEL]))),
         ],
-    ),
+    )
+    .now(since_hit),
     Graph::new(
         "Noise",
         noise_level,
@@ -342,7 +352,8 @@ const GRAPHS: &[Graph] = &[
             }),
             Handle::new(None, Some("Level"), |v| (0.0, height(v[0]))),
         ],
-    ),
+    )
+    .now(since_hit),
     Graph::new(
         "Noise",
         response,
@@ -389,9 +400,18 @@ const RATIOS: [[f32; 5]; 5] = [
     [1.504, 2.02, 2.74, 3.76, 5.43],
     [2.0, 3.0, 4.0, 5.0, 6.0],
 ];
-/// Square frequencies of the metallic sources.
-const METAL: [f32; 6] = [317.0, 465.0, 568.0, 805.0, 836.0, 1230.0];
-const CYMBAL: [f32; 6] = [1117.0, 1693.0, 2389.0, 3109.0, 3727.0, 5077.0];
+/// Square frequencies of the metallic source, as in analog drum machines.
+const METAL: [f32; 6] = [205.3, 304.4, 369.6, 522.7, 540.0, 800.0];
+
+/// The cymbal of a noise source.
+fn cymbal(source: f32) -> Option<cymbal::Metal> {
+    match source as usize {
+        2 => Some(cymbal::Metal::Crash),
+        5 => Some(cymbal::Metal::Ride),
+        6 => Some(cymbal::Metal::Hats),
+        _ => None,
+    }
+}
 
 /// Frames between computations of the envelopes and coefficients of a pad.
 const CTRL: u32 = 16;
@@ -443,6 +463,7 @@ struct Voice {
     mode_phase: [f32; 5],
     fm_phase: f32,
     metal: [f32; 6],
+    cymbal: Box<Cymbal>,
     held: [f32; 2],
     hold: f32,
     /// Bursts that are still to come, the frame of the next one, and the level of the current one.
@@ -481,6 +502,7 @@ impl Voice {
             mode_phase: [0.0; 5],
             fm_phase: 0.0,
             metal: [0.0, 0.31, 0.72, 0.18, 0.53, 0.87],
+            cymbal: Cymbal::new(),
             held: [0.0; 2],
             hold: 0.0,
             bursts: 0,
@@ -511,7 +533,24 @@ impl Voice {
         }
     }
 
-    fn hit(&mut self, vel: f32, bursts: u32) {
+    fn hit(&mut self, vel: f32, bursts: u32, v: &[f32], sr: f32) {
+        let ringing = self.on;
+        let mut fresh = true;
+        if let Some(metal) = cymbal(v[SOURCE]).filter(|_| v[N_LEVEL] > 0.0) {
+            // The rest of the previous hit continues at its level, whatever the new velocity is.
+            let gain = |vel: f32| loudness(v, vel) * (1.0 - 0.3 * v[DYNAMICS] * (1.0 - vel));
+            let keep = if ringing { self.noise.v * gain(self.vel) / gain(vel) } else { 0.0 };
+            self.cymbal.hit(metal, &cymbal::Hit {
+                pitch: v[N_PITCH],
+                decay: v[N_DECAY],
+                outer: v[N_DECAY],
+                force: 1.0 - v[DYNAMICS] * (1.0 - vel),
+                keep,
+            }, sr);
+            // It must not be heard twice.
+            self.last = [0.0; 2];
+            fresh = !ringing;
+        }
         self.stop();
         self.on = true;
         self.n = 0;
@@ -527,8 +566,10 @@ impl Voice {
         self.next = 0;
         self.burst = 0.0;
         self.from = 0;
-        self.filter = Default::default();
-        self.tilt = Default::default();
+        if fresh {
+            self.filter = Default::default();
+            self.tilt = Default::default();
+        }
     }
 
     /// Directs the ramps at the values of the frame `end`. Returns false when the sound has ended.
@@ -578,21 +619,14 @@ impl Voice {
         let pitch = v[N_PITCH];
         match v[SOURCE] as usize {
             0 => (self.rng.bi(), self.rng.bi()),
-            1 | 2 => {
-                let cymbal = v[SOURCE] == 2.0;
+            1 => {
                 let mut s = [0.0; 6];
-                for ((s, ph), hz) in s.iter_mut().zip(&mut self.metal).zip(if cymbal { CYMBAL } else { METAL }) {
-                    let dt = hz * pitch * 1.6 / sr;
+                for ((s, ph), hz) in s.iter_mut().zip(&mut self.metal).zip(METAL) {
+                    let dt = hz * pitch / sr;
                     *ph = wrap(*ph + dt);
                     *s = if *ph < 0.5 { 1.0 } else { -1.0 } + blep(*ph, dt) - blep(wrap(*ph + 0.5), dt);
                 }
-                // The sidebands of multiplied squares are dense, as the modes of a cymbal are.
-                let (a, b) = if cymbal {
-                    (s[0] * s[3] + s[1] * s[4], s[2] * s[5] + s[0] * s[4])
-                } else {
-                    (s[0] + s[2] + s[4], s[1] + s[3] + s[5])
-                };
-                let k = if cymbal { 0.32 } else { 0.24 };
+                let (a, b, k) = (s[0] + s[2] + s[4], s[1] + s[3] + s[5], 0.24);
                 let (n, m) = (self.rng.bi() * 0.3, self.rng.bi() * 0.3);
                 ((a + b) * k + n, (a - b) * k + m)
             }
@@ -600,6 +634,7 @@ impl Voice {
                 let mut dust = || if self.rng.uni() < 1500.0 * pitch / sr { self.rng.bi() * 3.0 } else { 0.0 };
                 (dust(), dust())
             }
+            2 | 5 | 6 => self.cymbal.next(&mut self.rng).into(),
             _ => {
                 self.hold += 6000.0 * pitch / sr;
                 if self.hold >= 1.0 {
@@ -712,12 +747,16 @@ impl Voice {
             }
         }
         self.n += 1;
-        let hit = 1.0 - v[DYNAMICS] * (1.0 - (0.1 + 0.9 * self.vel * self.vel));
-        let gain = v[LEVEL] * v[LEVEL] * hit * (1.0 + 0.15 * vary * self.vary[1]);
+        let gain = v[LEVEL] * v[LEVEL] * loudness(v, self.vel) * (1.0 + 0.15 * vary * self.vary[1]);
         let pan = v[PAN];
         self.last = [out[0] * gain * (1.0 - pan.max(0.0)), out[1] * gain * (1.0 + pan.min(0.0))];
         self.last
     }
+}
+
+/// The gain of a velocity.
+fn loudness(v: &[f32], vel: f32) -> f32 {
+    1.0 - v[DYNAMICS] * (1.0 - (0.1 + 0.9 * vel * vel))
 }
 
 /// A small room: two diffusers per channel and four delay lines with feedback.
@@ -817,7 +856,7 @@ impl Synth for Kit {
                 v.stop();
             }
         }
-        self.voices[i].hit(vel, bursts);
+        self.voices[i].hit(vel, bursts, &self.par.now[i * N..(i + 1) * N], self.sr);
     }
 
     fn note_off(&mut self, _: u8) {}
@@ -874,6 +913,13 @@ impl Synth for Kit {
             let back = 1.25 * kit[K_LEVEL] * kit[K_LEVEL] / (1.0 + kit[K_DRIVE] * 1.6);
             *l = self.dc[0].hp(tanh(dry[0] * g) * back, cut);
             *r = self.dc[1].hp(tanh(dry[1] * g) * back, cut);
+        }
+    }
+
+    // The time since the hit in seconds for each pad that sounds.
+    fn live(&self, out: &mut Report) {
+        for (o, v) in out.iter_mut().zip(&self.voices).filter(|(_, v)| v.on) {
+            *o = v.n as f32 / self.sr;
         }
     }
 }

@@ -46,7 +46,8 @@ const N: usize = PARAMS.len();
 
 pub static INFO: FxInfo = FxInfo {
     name: "Granular Pitch Shifter",
-    about: "two-voice pitch shifting",
+    keyed: false,
+    reductions: 0,
     params: PARAMS,
     presets: &[
         ("Octave Up", &[]),
@@ -395,7 +396,7 @@ mod tests {
         let mut e = s.build(SR);
         let (mut l, mut r) = (input.to_vec(), input.to_vec());
         for (l, r) in l.chunks_mut(64).zip(r.chunks_mut(64)) {
-            e.process(l, r, &Ctx { bpm: 120.0 });
+            e.process(l, r, &Ctx::new(120.0));
         }
         l
     }

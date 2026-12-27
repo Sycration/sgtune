@@ -1,9 +1,9 @@
 //! The wave of the two lines, the course of the distortion and the amplitude envelope of the
 //! Phase Distortion Synth.
 
-use crate::adsr_graph;
+use crate::{adsr_graph, lfo_graph};
 use crate::dsp::{blep, sin1, wrap};
-use crate::graph::{ADSR, Graph, Handle, Look, View, adsr};
+use crate::graph::{ADSR, Graph, Handle, Look, View, adsr, adsr_pos, sine};
 
 pub const GRAPHS: &[Graph] = &[
     Graph::new("", wave, &[
@@ -26,8 +26,14 @@ pub const GRAPHS: &[Graph] = &[
             (v.norm("dcw_env.attack") * a + v.norm("dcw_env.decay") * d + s + v.norm("dcw_env.release") * r, v.get("dcw.amount") * 0.94)
         })
         .span(ADSR[3], 0.94),
-    ]),
-    adsr_graph!("Amp env", "Attack", "Decay", "Sustain", "Release"),
+    ])
+    .now(|v, l, line| {
+        if let Some(at) = l.get(1) {
+            line(adsr_pos(v.norm("dcw_env.attack"), v.norm("dcw_env.decay"), v.norm("dcw_env.release"), at));
+        }
+    }),
+    adsr_graph!("Amp env", 0, "Attack", "Decay", "Sustain", "Release"),
+    lfo_graph!("LFO", 2, "Rate", |_: &View| 1.0, [], sine),
 ];
 
 /// The phase increment of middle C at 48 kHz; the edge of a bend is not narrower than three samples.

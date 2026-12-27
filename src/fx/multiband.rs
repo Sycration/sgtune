@@ -30,6 +30,7 @@
 //! exactly the input. In this small range a weak comb filter is possible.
 
 use super::{Control, Ctx, Effect, FxInfo};
+use crate::live::Report;
 use crate::params::{Curve::*, Defs, Unit, p, pct, secs};
 use std::f32::consts::{PI, SQRT_2};
 
@@ -57,7 +58,8 @@ const PARAMS: Defs = &[
 
 pub static INFO: FxInfo = FxInfo {
     name: "3-Band Compressor",
-    about: "dynamics per band",
+    keyed: true,
+    reductions: 3,
     params: PARAMS,
     presets: &[
         ("Gentle Glue", &[]),
@@ -96,6 +98,7 @@ pub static INFO: FxInfo = FxInfo {
             ctl: Control::new(PARAMS),
             tick: 0,
             net: Default::default(),
+            key: Default::default(),
             coefs: Coefs::new(200.0, 2500.0, sr),
             env: [0.0; 3],
             gain: [1.0; 3],
@@ -212,6 +215,8 @@ struct Multiband {
     /// Frames since the start of the current 16-frame control block.
     tick: usize,
     net: [Network; 2],
+    /// The band split of the key input.
+    key: [Network; 2],
     coefs: Coefs,
     /// Peak envelope per band, linear.
     env: [f32; 3],
@@ -225,7 +230,7 @@ impl Effect for Multiband {
         self.ctl.par.set(v, jump);
     }
 
-    fn process(&mut self, l: &mut [f32], r: &mut [f32], _: &Ctx) {
+    fn process(&mut self, l: &mut [f32], r: &mut [f32], ctx: &Ctx) {
         let mut at = 0;
         while at < l.len() {
             let n = self.ctl.advance(l.len() - at);
@@ -250,12 +255,16 @@ impl Effect for Multiband {
                 }
             }
             let xf = (mix / 0.04).min(1.0);
-            for (l, r) in l[at..at + n].iter_mut().zip(&mut r[at..at + n]) {
+            for (k, (l, r)) in l[at..at + n].iter_mut().zip(&mut r[at..at + n]).enumerate() {
                 let bl = self.net[0].run(*l, &self.coefs);
                 let br = self.net[1].run(*r, &self.coefs);
+                let (kl, kr) = match ctx.side {
+                    Some((l, r)) => (self.key[0].run(l[at + k], &self.coefs), self.key[1].run(r[at + k], &self.coefs)),
+                    None => (bl, br),
+                };
                 let mut wet = [0.0; 2];
                 for i in 0..3 {
-                    let peak = bl[i].abs().max(br[i].abs());
+                    let peak = kl[i].abs().max(kr[i].abs());
                     let k = if peak > self.env[i] { att[i] } else { rel[i] };
                     self.env[i] += (peak - self.env[i]) * k;
                     self.gain[i] += self.step[i];
@@ -272,7 +281,19 @@ impl Effect for Multiband {
 
     fn reset(&mut self) {
         self.net = Default::default();
+        self.key = Default::default();
         self.env = [0.0; 3];
+    }
+
+    // The reductions of the bands, and their levels in dB.
+    fn live(&self, out: &mut Report) {
+        let v = &self.ctl.par.now;
+        for i in 0..3 {
+            let level = 20.0 * self.env[i].max(1e-6).log10();
+            let o = 2 + i * 4;
+            out[i] = (-curve(level, v[o], v[o + 1], v[o + 2])).max(0.0);
+            out[3 + i] = level;
+        }
     }
 }
 
@@ -315,7 +336,7 @@ mod tests {
             let mut l: Vec<f32> = (0..48000).map(|i| 0.01 * (2.0 * PI * 1000.0 * i as f32 / 48000.0).sin()).collect();
             let mut r = l.clone();
             for (l, r) in l.chunks_mut(64).zip(r.chunks_mut(64)) {
-                e.process(l, r, &Ctx { bpm: 120.0 });
+                e.process(l, r, &Ctx::new(120.0));
             }
             l[40000..].iter().fold(0.0f32, |a, b| a.max(b.abs())) / 0.01
         };

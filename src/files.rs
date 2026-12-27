@@ -35,6 +35,15 @@ fn state_dir() -> PathBuf {
 
 /// Written through a temporary file, so an interrupted save cannot damage the old version.
 pub fn write(path: &Path, text: &str) -> io::Result<()> {
+    let done = replace(path, text);
+    match &done {
+        Ok(()) => log!(File, "write", path = path.display().to_string(), size = text.len()),
+        Err(e) => log!(File, "write", path = path.display().to_string(), error = e.to_string()),
+    }
+    done
+}
+
+fn replace(path: &Path, text: &str) -> io::Result<()> {
     if let Some(d) = path.parent() {
         fs::create_dir_all(d)?;
     }
@@ -45,7 +54,12 @@ pub fn write(path: &Path, text: &str) -> io::Result<()> {
 }
 
 pub fn load(path: &Path) -> Result<Song, String> {
-    Song::from_json(&fs::read_to_string(path).map_err(|e| e.to_string())?)
+    let song = fs::read_to_string(path).map_err(|e| e.to_string()).and_then(|s| Song::from_json(&s));
+    match &song {
+        Ok(s) => log!(File, "read", path = path.display().to_string(), tracks = s.tracks.len()),
+        Err(e) => log!(File, "read", path = path.display().to_string(), error = e),
+    }
+    song
 }
 
 /// The folders shown in the file browser: a name and a path.
@@ -105,10 +119,12 @@ fn autosave_path() -> PathBuf {
 }
 
 pub fn autosave(song: &Song) {
+    log!(File, "autosave");
     let _ = write(&autosave_path(), &song.to_json());
 }
 
 pub fn clear_autosave() {
+    log!(File, "delete", path = autosave_path().display().to_string());
     let _ = fs::remove_file(autosave_path());
 }
 

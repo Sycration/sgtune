@@ -15,6 +15,7 @@
 
 use super::{Control, Ctx, Effect, FxInfo};
 use crate::dsp::{OnePole, sin1, tanh, wrap};
+use crate::live::Report;
 use crate::params::{Curve::*, Defs, Unit, choice, p, pct};
 use std::f32::consts::PI;
 
@@ -36,7 +37,8 @@ const PARAMS: Defs = &[
 
 pub static INFO: FxInfo = FxInfo {
     name: "Allpass Phaser",
-    about: "swept notches",
+    keyed: false,
+    reductions: 0,
     params: PARAMS,
     presets: &[
         ("Classic Sweep", &[]),
@@ -166,6 +168,14 @@ impl Effect for Phaser {
         self.fb = [0.0; 2];
         self.hp = Default::default();
     }
+
+    // The phase of the left LFO, and the frequency of the left stages in Hz.
+    fn live(&self, out: &mut Report) {
+        out[0] = self.phase;
+        if self.primed {
+            out[1] = ((1.0 + self.a[0]) / (1.0 - self.a[0])).atan() * self.sr / PI;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -177,7 +187,7 @@ mod tests {
         let sr = 48000.0;
         let mut e = (INFO.make)(sr);
         e.set_params(&with_changes(PARAMS, changes), true);
-        let ctx = Ctx { bpm: 120.0 };
+        let ctx = Ctx::new(120.0);
         let mut l: Vec<f32> = (0..24000).map(|i| (2.0 * PI * hz * i as f32 / sr).sin()).collect();
         let mut r = l.clone();
         for (l, r) in l.chunks_mut(64).zip(r.chunks_mut(64)) {

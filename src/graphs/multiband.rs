@@ -32,7 +32,7 @@ fn centres(v: &View) -> [f32; 3] {
 /// The transfer graph of one band, from -60 dB to 0 dB at the input and from -72 dB to 12 dB at
 /// the output.
 macro_rules! band {
-    ($group:literal) => {
+    ($group:literal, $live:literal) => {
         Graph::new($group, transfer, &[
             Handle::new(Some("Thresh"), None, |v| {
                 let x = (v.get("Thresh") + 60.0) / 60.0;
@@ -42,6 +42,13 @@ macro_rules! band {
             Handle::new(None, Some("Ratio"), |v| (1.0, transfer(v, 1.0))).span(1.0, -0.2),
             Handle::new(None, Some("Gain"), |v| (0.04, transfer(v, 0.04))).span(1.0, 24.0 / 84.0),
         ])
+        .act(|v, x| (12.0 + 60.0 * x + v.get("Gain")) / 84.0, |v, l| {
+            // Loud parts are reduced from the threshold up, and quiet ones raised from there down.
+            let (level, thresh) = (1.0 + l.get($live)? / 60.0, 1.0 + v.get("Thresh") / 60.0);
+            let knee = 0.05;
+            Some(if level > thresh - knee { (thresh - knee, level) } else { (level, thresh - knee) })
+        })
+        .now(|_, l, line| l.get($live).into_iter().for_each(|level| line(1.0 + level / 60.0)))
     };
 }
 
@@ -63,9 +70,9 @@ pub const GRAPHS: &[Graph] = &[
         Handle::new(None, Some("high.thresh"), |v| (centres(v)[2], thresholds(v, centres(v)[2]))).span(1.0, 0.8),
     ])
     .look(crate::graph::Look::Area),
-    band!("Low"),
-    band!("Mid"),
-    band!("High"),
+    band!("Low", 3),
+    band!("Mid", 4),
+    band!("High", 5),
 ];
 
 /// The gain in dB of a band at a level, as in the audio code, with the 6 dB knee and the upward

@@ -1,8 +1,8 @@
 //! The arrangement: track headers and clips on a timeline.
 
-use super::{Dots, Ui, header, meter, rect};
+use super::{Dots, Ui, dance, header, meter, rect};
 use crate::actions::{Act, Pane};
-use crate::app::{App, Hit};
+use crate::app::{App, Chain, Hit};
 use crate::music::{Clip, PPQ, Track};
 use crate::ui::theme::Rgb;
 use ratatui::layout::Rect;
@@ -82,6 +82,10 @@ pub fn draw(app: &mut App, ui: &mut Ui, r: Rect) {
             }
         }
     }
+    if app.dance {
+        let beat = app.playing().then(|| (app.heard() / PPQ as f64) as f32);
+        dance::draw(ui, lanes, beat);
+    }
 }
 
 fn track_head(app: &mut App, ui: &mut Ui, r: Rect, i: usize) {
@@ -112,8 +116,8 @@ fn track_head(app: &mut App, ui: &mut Ui, r: Rect, i: usize) {
         ui.text(sx, r.y + 1, 1, "≡", t.text);
         app.hits.push((rect(sx - 1, r.y + 1, 3, 1), Hit::TrackMenu(i)));
     }
-    app.hits.push((rect(mx, r.y, 1, 1), Hit::Mute(i)));
-    app.hits.push((rect(sx, r.y, 1, 1), Hit::Solo(i)));
+    app.hits.push((rect(mx, r.y, 1, 1), Hit::Mute(Chain::Track(i))));
+    app.hits.push((rect(sx, r.y, 1, 1), Hit::Solo(Chain::Track(i))));
 }
 
 fn lane(app: &App, ui: &mut Ui, r: Rect, i: usize, step: i64) {

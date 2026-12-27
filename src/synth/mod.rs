@@ -59,6 +59,7 @@ pub mod modal;
 pub mod formant;
 pub mod granular;
 pub mod blown_pipe;
+pub mod cymbal;
 pub mod drum_kit;
 pub mod layered_drum_kit;
 mod layered_drum_presets;
@@ -68,6 +69,7 @@ pub mod subtractive;
 pub mod plucked_string;
 
 use crate::graph::Graph;
+use crate::live::Report;
 use crate::params::{self, Defs};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -104,6 +106,11 @@ pub trait Synth: Send {
     /// Both slices have the same length, from 1 to [`MAX_BLOCK`]. Their previous contents are
     /// unspecified, so silence has to be written explicitly.
     fn render(&mut self, l: &mut [f32], r: &mut [f32]);
+
+    /// Writes what is shown in the graphs, such as the course of the envelopes of the latest note
+    /// ([`Poly::latest`]). See [`crate::live`]. All values are NaN before the call, which is made
+    /// after a block while the instrument is shown.
+    fn live(&self, _out: &mut Report) {}
 }
 
 /// A drum pad: a fixed pitch with its own name.
@@ -123,8 +130,6 @@ pub struct Info {
     /// The name states the synthesis method and the kind of sound, for example
     /// "KS Plucked String" or "4-Op FM". Invented or poetic names are not used.
     pub name: &'static str,
-    /// A few words shown in the instrument picker.
-    pub about: &'static str,
     /// The parameter table. Consecutive entries with the same `group` are shown as one card.
     /// Entries can be added, removed and reordered freely: song files store them by id.
     pub params: Defs,
@@ -271,6 +276,9 @@ impl TryFrom<PatchFile> for Patch {
     type Error = String;
     fn try_from(mut f: PatchFile) -> Result<Self, String> {
         let kind = Kind::ALL.into_iter().find(|k| k.info().name == f.synth);
+        if kind.is_none() {
+            log!(File, "read", name = f.synth, error = "unknown instrument");
+        }
         let kind = kind.ok_or_else(|| format!("unknown instrument \"{}\"", f.synth))?;
         if kind == Kind::DrumKit {
             drum_kit::upgrade(&mut f.params);
@@ -333,6 +341,12 @@ impl<V: Voice> Poly<V> {
             stacked: 0,
             mode: Mode::Poly,
         }
+    }
+
+    /// The sounding voice with the latest note.
+    pub fn latest(&self) -> Option<&V> {
+        let sounding = self.voices.iter().zip(&self.slots).filter(|(v, _)| !v.idle());
+        sounding.max_by_key(|(_, s)| s.age).map(|(v, _)| v)
     }
 
     /// Picks, in order: a voice with the same pitch, an idle one, the oldest released one,
@@ -446,6 +460,27 @@ mod conformance {
                 let (name, patch) = Patch::preset(k, i);
                 f(&format!("{}/{name}", k.info().name), &patch);
             }
+        }
+    }
+
+    #[test]
+    fn cymbals_ring_on_without_clicks() {
+        // The steps between frames right after a repeated soft hit are not larger than before it.
+        for (kind, pitch) in [(Kind::DrumKit, 49), (Kind::LayeredDrumKit, 49), (Kind::LayeredDrumKit, 51)] {
+            let mut s = Patch::preset(kind, 0).1.build(SR);
+            let mut play = |vel: f32, n: usize| {
+                let (mut l, mut r) = (vec![0.0; n], vec![0.0; n]);
+                s.note_on(pitch, vel);
+                s.render(&mut l, &mut r);
+                l
+            };
+            let a = play(1.0, 9600);
+            let b = play(0.05, 9600);
+            let step = |x: &[f32]| x.windows(2).map(|w| (w[1] - w[0]).abs()).fold(0.0, f32::max);
+            let edge = [&a[9590..], &b[..10]].concat();
+            assert!(step(&edge) < 1.5 * step(&a[8600..]), "{kind:?} {pitch}: {} {}", step(&edge), step(&a[8600..]));
+            let rms = |x: &[f32]| (x.iter().map(|x| x * x).sum::<f32>() / x.len() as f32).sqrt();
+            assert!(rms(&b[..480]) > 0.6 * rms(&a[9120..]), "{kind:?} {pitch} stops when it is hit again");
         }
     }
 

@@ -6,11 +6,13 @@ use crate::graph::{Graph, Handle, View};
 pub const GRAPHS: &[Graph] = &[
     Graph::new("", left, &[
         Handle::new(None, Some("shape.depth"), |v| trough(v, 0.0, false)).span(1.0, -0.9),
-    ]),
+    ])
+    .now(|_, l, line| l.cycle(0, 2.0).into_iter().for_each(line)),
     Graph::new("", right, &[
         // The shift of 180 degrees moves the right channel by a quarter of the picture.
         Handle::new(Some("stereo.spread"), None, |v| trough(v, v.get("stereo.spread") / 360.0, true)).span(-0.25, 1.0),
-    ]),
+    ])
+    .now(|_, l, line| l.cycle(0, 2.0).into_iter().for_each(line)),
 ];
 
 /// The length of one cycle in beats for each note division; the first, free, is unused.

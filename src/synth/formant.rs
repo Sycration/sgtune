@@ -23,6 +23,7 @@
 
 use super::{Info, Mode, Poly, Synth, Voice};
 use crate::dsp::{Env, EnvRates, OnePole, Rng, blep, pitch_hz, sin1, wrap};
+use crate::live::Report;
 use crate::params::{Curve::*, Defs, Smooth, Unit, choice, p, pct, secs};
 use std::f32::consts::PI;
 
@@ -63,7 +64,6 @@ const PARAMS: Defs = &[
 
 pub static INFO: Info = Info {
     name: "Formant Vocal Synth",
-    about: "sung vowels, choirs",
     params: PARAMS,
     presets: &[
         ("Alto Ah", &[]),
@@ -420,6 +420,13 @@ impl Synth for Formant {
             self.voices(&mut l[at..at + n], &mut r[at..at + n]);
             self.tick = (self.tick + n) % CTRL;
             at += n;
+        }
+    }
+
+    // The envelope, the time since the start of the note in seconds, and the phase of the vibrato.
+    fn live(&self, out: &mut Report) {
+        if let Some(vo) = self.poly.latest() {
+            (out[0], out[1], out[2]) = (vo.env.at(self.par.now[16]), vo.age, vo.vib);
         }
     }
 }

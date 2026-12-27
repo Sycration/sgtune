@@ -19,6 +19,7 @@
 
 use super::{Info, Poly, Synth, Voice};
 use crate::dsp::{Env, EnvRates, OnePole, Ring, Rng, Svf, SvfK, db, pitch_hz, sin1, tanh, wrap};
+use crate::live::Report;
 use crate::params::{Curve, Defs, Smooth, Unit, choice, p, pct, secs};
 
 /// Frames between parameter updates.
@@ -88,7 +89,6 @@ const PARAMS: Defs = &[
 
 pub static INFO: Info = Info {
     name: "Drawbar Tonewheel Organ",
-    about: "drawbars, scanner, rotary",
     params: PARAMS,
     presets: &[
         ("Gospel Full", &[
@@ -528,6 +528,16 @@ impl Synth for Organ {
             let (a, b) = self.rotary.run(x);
             *l = a * self.level;
             *r = b * self.level;
+        }
+    }
+
+    // The level of the percussion, and the phase of the scanner.
+    fn live(&self, out: &mut Report) {
+        if self.perc_gain > 0.0 && self.perc > 1e-3 {
+            out[0] = self.perc;
+        }
+        if self.scan_wet > 1e-4 {
+            out[1] = self.scan_turn;
         }
     }
 }

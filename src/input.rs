@@ -2,14 +2,16 @@
 
 use crate::actions::{Act, Pane, lookup};
 use crate::graph::{View, solve};
-use crate::app::{App, Drag, HandleAt, Hit, Modal, Ref, place};
+use crate::app::{App, Chain, Device, Drag, HandleAt, Hit, Modal, Place, Ref};
 use crate::browse::{Job, Out};
 use crate::music::{MAX_TICK, PPQ};
-use crate::ui;
+use crate::ui::{self, overlay};
 use ratatui::crossterm::event::{
     KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
 use ratatui::layout::Rect;
+
+pub mod roll;
 
 /// The name of a key as used in the command table, such as `ctrl+s` or `shift+up`.
 fn key_name(k: &KeyEvent) -> String {
@@ -51,9 +53,17 @@ fn key_name(k: &KeyEvent) -> String {
 }
 
 pub fn key(app: &mut App, k: KeyEvent) {
+    match k.kind {
+        KeyEventKind::Press => log!(Key, "press", name = key_name(&k), code = k.code, mods = k.modifiers),
+        KeyEventKind::Repeat => log!(Key, "repeat", name = key_name(&k), code = k.code, mods = k.modifiers),
+        KeyEventKind::Release => log!(Key, "release", name = key_name(&k), code = k.code, mods = k.modifiers),
+    }
     let plain = !k.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
     if k.kind == KeyEventKind::Release {
+        // Some terminals accept the request for releases without sending any, so they are only
+        // relied on once there has been one of a letter. Others only send those of keys like tab.
         if let KeyCode::Char(c) = k.code {
+            app.releases = true;
             app.key_up(c.to_ascii_lowercase());
         }
         return;
@@ -61,17 +71,25 @@ pub fn key(app: &mut App, k: KeyEvent) {
     if !matches!(app.modal, Modal::None) {
         return modal_key(app, k, plain);
     }
+    if in_roll(&app.drag) && k.code == KeyCode::Esc {
+        return app.cancel_drag();
+    }
     if app.keys && plain && let KeyCode::Char(c) = k.code
         // Shifted letters are still commands.
         && !c.is_uppercase()
         && !(k.modifiers.contains(KeyModifiers::SHIFT) && c.is_alphabetic())
     {
         if app.key_pitch(c).is_some() {
-            return app.key_down(c);
+            // The key by which the mode was entered can still be held.
+            if k.kind != KeyEventKind::Repeat || app.held.iter().any(|h| h.key == c) {
+                app.key_down(c);
+            }
+            return;
         }
         if (c == 'z' || c == 'x') && !app.drums() {
             app.finish_held();
             app.octave = (app.octave + if c == 'x' { 1 } else { -1 }).clamp(-4, 4);
+            log!(Play, "octave", to = app.octave);
             return;
         }
     }
@@ -79,29 +97,49 @@ pub fn key(app: &mut App, k: KeyEvent) {
     if app.keys && name == "esc" {
         return app.act(Act::Keys);
     }
+    if lookup(&name, app.focus).is_none() {
+        log!(Act, "ignore", name = name, error = "no command");
+    }
     let Some(a) = lookup(&name, app.focus) else { return };
-    let once = matches!(a, Act::Play | Act::Rec | Act::Loop | Act::Click | Act::Keys | Act::Zoom | Act::Mute | Act::Solo);
+    let once = matches!(a, Act::Play | Act::Rec | Act::Loop | Act::Click | Act::Dance | Act::Keys | Act::Zoom | Act::Mute | Act::Solo);
+    if once && k.kind == KeyEventKind::Repeat {
+        log!(Act, "ignore", name = name, error = "repeat of a single command");
+    }
     if !(once && k.kind == KeyEventKind::Repeat) {
+        // The notes of a drag must not be changed by a command in the meantime.
+        if in_roll(&app.drag) && !matches!(a, Act::Play | Act::Loop | Act::Click) {
+            up(app);
+        }
         app.act(a);
     }
 }
 
 fn modal_key(app: &mut App, k: KeyEvent, plain: bool) {
+    if k.modifiers.contains(KeyModifiers::CONTROL)
+        && let KeyCode::Char(c @ ('c' | 'x' | 'v')) = k.code
+    {
+        return clipboard(app, c);
+    }
     if let Modal::Files(b) = &mut app.modal {
         let out = b.key(k);
         return app.browsed(out);
     }
-    let quit = !plain && matches!(k.code, KeyCode::Char('c' | 'q'));
+    let quit = !plain && k.code == KeyCode::Char('q');
     if k.code == KeyCode::Esc || quit {
         return app.close();
     }
     match &mut app.modal {
         Modal::None | Modal::Files(_) => {}
-        Modal::Help(s) => match k.code {
-            KeyCode::Down | KeyCode::Right | KeyCode::PageDown | KeyCode::Char(' ') => *s += 1,
-            KeyCode::Up | KeyCode::Left | KeyCode::PageUp => *s = s.saturating_sub(1),
-            _ => app.modal = Modal::None,
-        },
+        Modal::Help { sel, top } => {
+            let n = overlay::key_sections().len();
+            match k.code {
+                KeyCode::Down | KeyCode::Tab => (*sel, *top) = ((*sel + 1) % n, 0),
+                KeyCode::Up | KeyCode::BackTab => (*sel, *top) = ((*sel + n - 1) % n, 0),
+                KeyCode::Right | KeyCode::PageDown | KeyCode::Char(' ') => *top += 10,
+                KeyCode::Left | KeyCode::PageUp => *top = top.saturating_sub(10),
+                _ => app.modal = Modal::None,
+            }
+        }
         Modal::List { items, query, sel, .. } => {
             let n = App::matches(items, query).len();
             match k.code {
@@ -121,7 +159,9 @@ fn modal_key(app: &mut App, k: KeyEvent, plain: bool) {
                     let s = *sel;
                     choose(app, s);
                 }
-                _ => {}
+                _ => {
+                    log!(Act, "ignore", name = key_name(&k), error = "no action in list");
+                }
             }
         }
         Modal::Text { text, ask, fresh, .. } => match k.code {
@@ -143,20 +183,59 @@ fn modal_key(app: &mut App, k: KeyEvent, plain: bool) {
                 text.push(c);
             }
             KeyCode::Left | KeyCode::Right | KeyCode::End => *fresh = false,
-            _ => {}
+            _ => {
+                log!(Act, "ignore", name = key_name(&k), error = "no action in text");
+            }
         },
+    }
+}
+
+/// Copies, cuts or pastes the text of the field that is being edited.
+fn clipboard(app: &mut App, c: char) {
+    if c == 'v' {
+        let s = app.text_buf.clone();
+        return paste(app, &s);
+    }
+    let text = match &mut app.modal {
+        Modal::Text { text, .. } => text,
+        Modal::List { query, .. } => query,
+        Modal::Files(b) => b.folder.as_mut().unwrap_or(&mut b.text),
+        _ => return,
+    };
+    if !text.is_empty() {
+        app.text_buf = text.clone();
+    }
+    if c == 'x' {
+        text.clear();
     }
 }
 
 fn choose(app: &mut App, row: usize) {
     let Modal::List { items, query, .. } = &app.modal else { return };
+    if App::matches(items, query).get(row).is_none() {
+        log!(App, "choose", error = "no item");
+    }
     if let Some(i) = App::matches(items, query).get(row) {
+        log!(App, "choose", name = items[*i].label);
         let p = items[*i].pick.clone();
         app.pick(p);
     }
 }
 
 pub fn paste(app: &mut App, s: &str) {
+    log!(Key, "paste", count = s.chars().count());
+    if matches!(app.modal, Modal::None) {
+        // In some terminals, ctrl+v is taken for this and does not arrive as a key.
+        if let Some(a) = lookup("ctrl+v", app.focus) {
+            app.act(a);
+        }
+        return;
+    }
+    if let Modal::List { query, sel, .. } = &mut app.modal {
+        query.extend(s.chars().filter(|c| !c.is_control()));
+        *sel = 0;
+        return;
+    }
     if let Modal::Files(b) = &mut app.modal {
         return b.insert(s);
     }
@@ -168,7 +247,7 @@ pub fn paste(app: &mut App, s: &str) {
     }
 }
 
-fn row_at(app: &App, y: u16) -> usize {
+pub fn row_at(app: &App, y: u16) -> usize {
     let a = app.roll.view.area;
     let line = (y.max(a.y) - a.y) as usize;
     let k = if app.roll.half { line * 2 } else { line / app.roll.tall as usize };
@@ -183,36 +262,76 @@ fn snap(t: i64, g: i64) -> i64 {
     (t + g / 2).div_euclid(g) * g
 }
 
+/// The movement closest to `d` by whole grid steps or to a grid line, for something at `at`.
+fn near(d: i64, g: i64, at: i64) -> i64 {
+    let (step, line) = (snap(d, g), snap(at + d, g) - at);
+    if (d - step).abs() <= (d - line).abs() { step } else { line }
+}
+
 pub fn mouse(app: &mut App, m: MouseEvent) {
     let (x, y) = (m.column, m.row);
+    app.hover = Some((x, y));
+    let dragged = !matches!(app.drag, Drag::None);
+    if dragged && matches!(m.kind, MouseEventKind::Down(_) | MouseEventKind::Moved) {
+        // Another button was pressed, or the release was not reported.
+        up(app);
+    }
     let inside = |r: &Rect| x >= r.x && x < r.right() && y >= r.y && y < r.bottom();
     let hit = app.hits.iter().rev().find(|(r, _)| inside(r)).map(|h| h.1);
     match m.kind {
         MouseEventKind::Down(b) => {
+            log!(Mouse, "down", hit = hit, button = b, x = x, y = y);
+            if hit.is_none() {
+                log!(Mouse, "ignore", x = x, y = y, error = "no target");
+            }
+            app.begin_drag();
             if let Some(h) = hit {
                 down(app, h, b, x, y, m.modifiers);
+                if !matches!(app.drag, Drag::None) {
+                    log!(Mouse, "drag start", hit = h, x = x, y = y);
+                }
             }
         }
-        MouseEventKind::Drag(_) => drag(app, x, y, m.modifiers),
-        MouseEventKind::Up(_) => up(app),
-        MouseEventKind::ScrollUp => scroll(app, hit, -1, m.modifiers),
-        MouseEventKind::ScrollDown => scroll(app, hit, 1, m.modifiers),
-        MouseEventKind::ScrollLeft => scroll(app, hit, -1, KeyModifiers::SHIFT),
-        MouseEventKind::ScrollRight => scroll(app, hit, 1, KeyModifiers::SHIFT),
+        MouseEventKind::Drag(_) => {
+            app.last_click = None;
+            app.pull.0 = Some((x, y, m.modifiers));
+            drag(app, x, y, m.modifiers)
+        }
+        MouseEventKind::Up(_) => {
+            log!(Mouse, "up", hit = hit, x = x, y = y);
+            if !matches!(app.drag, Drag::None) {
+                log!(Mouse, "drag end", hit = hit, x = x, y = y);
+            }
+            up(app)
+        }
+        MouseEventKind::ScrollUp => scroll(app, hit, x, -1, m.modifiers),
+        MouseEventKind::ScrollDown => scroll(app, hit, x, 1, m.modifiers),
+        MouseEventKind::ScrollLeft => scroll(app, hit, x, -1, KeyModifiers::SHIFT),
+        MouseEventKind::ScrollRight => scroll(app, hit, x, 1, KeyModifiers::SHIFT),
         _ => {}
+    }
+    // What is dragged stays at the pointer when the view is scrolled or zoomed.
+    let wheel = matches!(m.kind, MouseEventKind::ScrollUp | MouseEventKind::ScrollDown | MouseEventKind::ScrollLeft | MouseEventKind::ScrollRight);
+    if wheel && in_roll(&app.drag) && !matches!(app.drag, Drag::Pan { .. }) {
+        drag(app, x, y, m.modifiers - KeyModifiers::CONTROL);
     }
 }
 
 fn down(app: &mut App, h: Hit, b: MouseButton, x: u16, y: u16, mods: KeyModifiers) {
     let left = b == MouseButton::Left;
     let double = left && app.double_click(x, y);
+    if double {
+        log!(Mouse, "double click", hit = h, x = x, y = y);
+    }
     // A click in a pane also gives it the focus.
     let pane = match h {
         Hit::Pane(p) => Some(p),
         Hit::SongRuler | Hit::SongLane => Some(Pane::Song),
         Hit::RollRuler | Hit::RollKeys | Hit::RollGrid | Hit::RollVel => Some(Pane::Roll),
-        Hit::Param(Ref::Patch(..) | Ref::Fx(..), ..) | Hit::Pad(_) | Hit::Graph(_) | Hit::Device(_) | Hit::MasterDevice(_) => Some(Pane::Sound),
-        Hit::Act(Act::PrevPreset | Act::NextPreset | Act::Presets | Act::AddFx | Act::Menu) => Some(Pane::Sound),
+        Hit::Param(Ref::Patch(..) | Ref::Fx(..) | Ref::Midi(..), ..) | Hit::Pad(_) | Hit::Meters | Hit::Graph(_) | Hit::Device(_) | Hit::Open(..) => Some(Pane::Sound),
+        Hit::Act(Act::PrevPreset | Act::NextPreset | Act::Presets | Act::AddFx | Act::AddMidi | Act::KeyInput | Act::Menu) => Some(Pane::Sound),
+        Hit::Cell(..) => Some(Pane::Route),
+        Hit::Param(Ref::Send(..), ..) if app.lower == Pane::Route => Some(Pane::Route),
         Hit::Param(..) => Some(Pane::Mix),
         _ => None,
     };
@@ -222,6 +341,7 @@ fn down(app: &mut App, h: Hit, b: MouseButton, x: u16, y: u16, mods: KeyModifier
     match h {
         Hit::Act(a) => app.act(a),
         Hit::Item(i) => choose(app, i),
+        Hit::Section(i) => app.modal = Modal::Help { sel: i, top: 0 },
         Hit::Device(i) => {
             app.open_device(i);
             if !left {
@@ -232,9 +352,10 @@ fn down(app: &mut App, h: Hit, b: MouseButton, x: u16, y: u16, mods: KeyModifier
                 app.drag = Drag::Device { at: x, moved: false };
             }
         }
-        Hit::MasterDevice(i) => {
-            app.on_master = true;
-            app.open_device(i);
+        Hit::Open(c, k) => {
+            app.select(c);
+            let i = app.devices().iter().position(|d| *d == Device::Fx(c, k));
+            app.open_device(i.unwrap_or(0));
             if !left {
                 app.act(Act::Menu);
             }
@@ -252,16 +373,44 @@ fn down(app: &mut App, h: Hit, b: MouseButton, x: u16, y: u16, mods: KeyModifier
                 app.drag = Drag::Track { column, moved: false };
             }
         }
+        Hit::Strip(c) => {
+            if let Some(row) = app.rows_of_matrix().iter().position(|r| *r == c).filter(|_| app.lower == Pane::Route) {
+                app.point_at_cell(row, app.cell.1);
+            }
+            app.select(c);
+            if !left {
+                app.act(Act::Menu);
+            } else if double {
+                app.act(Act::Goto(Pane::Sound));
+            }
+        }
+        Hit::Output(c) => {
+            app.select(c);
+            app.act(Act::Output);
+        }
+        Hit::Cell(row, col) => {
+            app.point_at_cell(row, col);
+            match app.cell_send() {
+                _ if !left => app.clear_cell(),
+                Some(r) => app.drag = Drag::Cell { send: (r, app.get(r)), at: (x, y), moved: double },
+                None if !double => app.toggle_cell(),
+                None => {}
+            }
+        }
         Hit::TrackMenu(i) => {
             app.select_track(i as i32);
             app.track_menu();
         }
-        Hit::Mute(i) | Hit::Solo(i) => {
-            let (track, master) = (app.track, app.on_master);
-            app.track = i;
-            app.on_master = false;
+        Hit::Mute(c) | Hit::Solo(c) => {
+            // The selection stays as it is.
+            let before = (app.track, app.place);
+            match c {
+                Chain::Track(t) => (app.track, app.place) = (t, Place::Track),
+                Chain::Bus(b) => app.place = Place::Bus(b),
+                Chain::Master => return,
+            }
             app.act(if matches!(h, Hit::Mute(_)) { Act::Mute } else { Act::Solo });
-            (app.track, app.on_master) = (track, master);
+            (app.track, app.place) = before;
         }
         Hit::Param(r, rect, vertical) => {
             app.point_at(r);
@@ -278,13 +427,17 @@ fn down(app: &mut App, h: Hit, b: MouseButton, x: u16, y: u16, mods: KeyModifier
         Hit::Pad(p) => {
             app.roll.pitch = p;
             if left {
-                app.preview(p, 110);
+                app.strike(p, 110);
             } else {
                 app.act(Act::PadSound);
             }
         }
+        Hit::Meters => app.live.reset(),
         Hit::Graph(area) => {
             let far = |h: &&HandleAt| (h.at.0 as i32 - x as i32).pow(2) + (h.at.1 as i32 - y as i32).pow(2) * 4;
+            if !app.handles.iter().any(|h| h.area == area) {
+                log!(Mouse, "ignore", hit = Hit::Graph(area), error = "no handle");
+            }
             let Some(h) = app.handles.iter().filter(|h| h.area == area).min_by_key(far) else { return };
             let (hx, hy) = (h.x, h.y);
             let h = h.clone();
@@ -322,20 +475,19 @@ fn down(app: &mut App, h: Hit, b: MouseButton, x: u16, y: u16, mods: KeyModifier
         Hit::RollKeys => {
             let p = app.rows()[row_at(app, y)];
             app.roll.pitch = p;
-            app.preview(p, 100);
+            app.strike(p, 100);
             app.drag = Drag::Keys(p);
         }
-        Hit::RollGrid => roll_down(app, b, x, y, mods),
-        Hit::RollVel => {
-            app.mark("");
-            app.drag = Drag::Vel;
-            drag(app, x, y, mods);
+        Hit::RollGrid => roll::down(app, b, x, y, mods, double),
+        Hit::RollVel => roll::vel_down(app, x, y, mods),
+        Hit::Pane(_) | Hit::Block => {
+            log!(Mouse, "ignore", hit = h, error = "no action");
         }
-        Hit::Pane(_) | Hit::Block => {}
     }
 }
 
 fn file_down(app: &mut App, h: Hit, double: bool) {
+    log!(File, "browse", hit = h, double = double);
     let Modal::Files(b) = &mut app.modal else { return };
     let mut out = Out::Stay;
     match h {
@@ -355,7 +507,9 @@ fn file_down(app: &mut App, h: Hit, double: bool) {
             b.folder = None;
             b.go(dir);
         }
-        _ => {}
+        _ => {
+            log!(Mouse, "ignore", hit = h, error = "no action");
+        }
     }
     app.browsed(out);
 }
@@ -363,6 +517,7 @@ fn file_down(app: &mut App, h: Hit, double: bool) {
 fn song_down(app: &mut App, b: MouseButton, x: u16, y: u16, double: bool) {
     let i = track_at(app, y);
     if i >= app.song.tracks.len() {
+        log!(Mouse, "ignore", track = i, error = "no track");
         return;
     }
     app.select_track(i as i32);
@@ -391,72 +546,6 @@ fn song_down(app: &mut App, b: MouseButton, x: u16, y: u16, double: bool) {
             Drag::Clip { track: i, idx, grab: t - c.start, orig, moved: false }
         };
     }
-}
-
-fn roll_down(app: &mut App, b: MouseButton, x: u16, y: u16, mods: KeyModifiers) {
-    let t = app.roll.view.tick(x).max(0);
-    let row = row_at(app, y);
-    let mut pitch = app.rows()[row];
-    let tpc = app.roll.view.tpc;
-    // A note is hit if any part of it is in the cell.
-    let find = |app: &App, p: u8| {
-        app.note_at(t, p).or_else(|| {
-            let c = app.clip()?;
-            c.notes.iter().position(|n| n.pitch == p && n.start < t + tpc && n.end() > t)
-        })
-    };
-    let mut note = find(app, pitch);
-    if note.is_none() && app.roll.half && let Some(p) = app.rows().get(row + 1).copied() {
-        note = find(app, p);
-        if note.is_some() {
-            pitch = p;
-        }
-    }
-    let g = app.grid();
-    app.roll.anchor = None;
-    app.roll.pitch = pitch;
-    app.roll.at = t / g * g;
-    if b == MouseButton::Right || b == MouseButton::Middle {
-        app.mark("");
-        app.drag = Drag::Erase;
-        return drag(app, x, y, mods);
-    }
-    if mods.intersects(KeyModifiers::SHIFT | KeyModifiers::CONTROL) && note.is_none() {
-        app.drag = Drag::Marquee { from: (t, row) };
-        return;
-    }
-    let was_new = note.is_none();
-    if was_new {
-        app.clear_sel();
-        app.add_note(app.roll.at, pitch);
-        note = app.note_at(app.roll.at, pitch);
-    }
-    let Some(i) = note else { return };
-    let track = app.track;
-    let Some(ci) = app.clip_idx() else { return };
-    let n = app.song.tracks[track].clips[ci].notes[i].clone();
-    if !was_new {
-        if mods.contains(KeyModifiers::SHIFT) {
-            let s = &mut app.song.tracks[track].clips[ci].notes[i].sel;
-            *s = !*s;
-            return;
-        }
-        if !n.sel {
-            app.clear_sel();
-        }
-        app.roll.vel = n.vel;
-        app.roll.len = n.len;
-        app.preview(pitch, n.vel);
-    }
-    app.song.tracks[track].clips[ci].notes[i].sel = true;
-    let orig = app.song.tracks[track].clips[ci].notes.clone();
-    let v = app.roll.view;
-    let tail = v.col(n.end() - 1) == v.col(t) && (was_new || v.col(n.start) != v.col(t));
-    app.drag = if tail {
-        Drag::Size { grab: n.end(), orig }
-    } else {
-        Drag::Notes { grab: (t, row), orig, moved: false, was_new }
-    };
 }
 
 /// The new position of the selected track while it is dragged. The headers are in a column in the
@@ -490,12 +579,21 @@ fn device_target(app: &App, x: u16) -> Option<usize> {
     (there && app.can_move_fx(to)).then_some(to)
 }
 
+/// Whether notes are edited or selected by the drag.
+fn in_roll(d: &Drag) -> bool {
+    matches!(
+        d,
+        Drag::Notes { .. } | Drag::Size { .. } | Drag::Vel { .. } | Drag::Marquee { .. } | Drag::Erase { .. } | Drag::Paint { .. } | Drag::Pan { .. }
+    )
+}
+
 fn drag(app: &mut App, x: u16, y: u16, mods: KeyModifiers) {
+    if in_roll(&app.drag) {
+        return roll::drag(app, x, y, mods);
+    }
     let mut d = std::mem::replace(&mut app.drag, Drag::None);
-    let g = app.grid();
     let bar = app.song.bar();
     match &mut d {
-        Drag::None => {}
         Drag::Handle { h, from, start, at } => {
             // As with sliders, ctrl gives fine steps.
             let fine = if mods.contains(KeyModifiers::CONTROL) { 0.2 } else { 1.0 };
@@ -541,6 +639,14 @@ fn drag(app: &mut App, x: u16, y: u16, mods: KeyModifiers) {
                 app.set(*r, def.denorm(v));
             }
         }
+        Drag::Cell { send: (r, from), at, moved } => {
+            *moved |= (x, y) != *at;
+            if *moved {
+                let fine = if mods.contains(KeyModifiers::CONTROL) { 0.2 } else { 1.0 };
+                let d = (at.1 as f32 - y as f32) * 0.05 + (x as f32 - at.0 as f32) * 0.02;
+                app.set(*r, *from + d * fine);
+            }
+        }
         Drag::Track { column, moved } => {
             if let Some(to) = track_target(app, *column, x, y) {
                 if !std::mem::replace(moved, true) {
@@ -561,111 +667,13 @@ fn drag(app: &mut App, x: u16, y: u16, mods: KeyModifiers) {
                 app.move_fx(to);
             }
         }
-        Drag::Notes { grab, orig, moved, was_new } => {
-            let t = app.roll.view.tick(x);
-            let dt = if (t - grab.0).abs() * 2 >= g || app.roll.view.tpc >= g { snap(t - grab.0, g) } else { 0 };
-            let dr = row_at(app, y) as i32 - grab.1 as i32;
-            if (dt, dr) != (0, 0) || *moved {
-                if !*moved && !*was_new {
-                    app.mark("");
-                }
-                app.mark("drag");
-                *moved = true;
-                let rows = app.rows();
-                let first = orig.iter().filter(|n| n.sel).map(|n| n.start).min().unwrap_or(0);
-                let dt = dt.max(-first);
-                let before = app.roll.pitch;
-                if let Some(i) = app.clip_idx() {
-                    let c = &mut app.song.tracks[app.track].clips[i];
-                    let len = c.len;
-                    c.notes = orig.clone();
-                    for n in c.notes.iter_mut().filter(|n| n.sel) {
-                        n.start = (n.start + dt).min(len - 1);
-                        n.len = n.len.min(len - n.start);
-                        let r = App::row_of(&rows, n.pitch) as i32 + dr;
-                        n.pitch = rows[r.clamp(0, rows.len() as i32 - 1) as usize];
-                    }
-                    app.roll.at = (t / g * g).clamp(0, len - 1);
-                }
-                app.roll.pitch = rows[row_at(app, y)];
-                if app.roll.pitch != before {
-                    app.preview(app.roll.pitch, app.roll.vel);
-                }
-            }
-        }
-        Drag::Size { grab, orig } => {
-            app.mark("drag");
-            let t = app.roll.view.tick(x) + app.roll.view.tpc;
-            let dt = snap(t - *grab, g);
-            if let Some(i) = app.clip_idx() {
-                let c = &mut app.song.tracks[app.track].clips[i];
-                let len = c.len;
-                for (n, o) in c.notes.iter_mut().zip(orig.iter()).filter(|(_, o)| o.sel) {
-                    n.len = (o.len + dt).max(g.min(o.len)).min(len - o.start);
-                    app.roll.len = n.len;
-                }
-            }
-        }
-        Drag::Vel => {
-            app.mark("vel drag");
-            let a = app.roll.view.area;
-            let r = app.hits.iter().find(|h| h.1 == Hit::RollVel).map(|h| h.0).unwrap_or(a);
-            let v = 1.0 - (y.max(r.y) - r.y) as f32 / r.height.saturating_sub(1).max(1) as f32;
-            let vel = (v.clamp(0.0, 1.0) * 126.0) as u8 + 1;
-            let t = app.roll.view.tick(x);
-            let (tpc, pitch) = (app.roll.view.tpc, app.roll.pitch);
-            if let Some(i) = app.clip_idx() {
-                let notes = &mut app.song.tracks[app.track].clips[i].notes;
-                let here = |n: &crate::music::Note| n.start >= t && n.start < t + tpc;
-                // With several notes in a column, selected ones or the cursor row come first.
-                let any_sel = notes.iter().any(|n| here(n) && n.sel);
-                let any_row = notes.iter().any(|n| here(n) && n.pitch == pitch);
-                for n in notes.iter_mut().filter(|n| here(n)) {
-                    if (!any_sel || n.sel) && (any_sel || !any_row || n.pitch == pitch) {
-                        n.vel = vel;
-                    }
-                }
-            }
-            app.roll.vel = vel;
-        }
-        Drag::Marquee { from } => {
-            let (t, row) = (app.roll.view.tick(x).max(0), row_at(app, y));
-            let (a, b) = (from.0.min(t), from.0.max(t) + app.roll.view.tpc);
-            let (hi, lo) = (from.1.min(row), from.1.max(row));
-            let rows = app.rows();
-            app.roll.anchor = Some((from.0 / g * g, from.1));
-            app.roll.at = t / g * g;
-            app.roll.pitch = rows[row];
-            if let Some(i) = app.clip_idx() {
-                for n in &mut app.song.tracks[app.track].clips[i].notes {
-                    let r = App::row_of(&rows, n.pitch);
-                    n.sel = n.end() > a && n.start < b && r >= hi && r <= lo;
-                }
-            }
-        }
-        Drag::Erase => {
-            app.mark("erase");
-            let t = app.roll.view.tick(x);
-            let (tpc, row, half) = (app.roll.view.tpc, row_at(app, y), app.roll.half);
-            let rows = app.rows();
-            if let Some(i) = app.clip_idx() {
-                app.song.tracks[app.track].clips[i].notes.retain(|n| {
-                    let r = App::row_of(&rows, n.pitch);
-                    let on = r == row || half && r == row + 1;
-                    !(on && n.start < t + tpc && n.end() > t)
-                });
-            }
-        }
         Drag::Clip { track, idx, grab, orig, moved } => {
             let to = track_at(app, y).min(app.song.tracks.len() - 1);
             let c = orig[*track][*idx].clone();
             let fine = if mods.contains(KeyModifiers::CONTROL) { PPQ } else { bar };
             let start = snap(app.view.tick(x) - *grab, fine).max(0);
             if *moved || start != c.start || to != *track {
-                if !*moved {
-                    app.mark("");
-                }
-                app.mark("clip drag");
+                app.mark_drag();
                 *moved = true;
                 for (t, o) in app.song.tracks.iter_mut().zip(orig.iter()) {
                     t.clips = o.clone();
@@ -680,7 +688,7 @@ fn drag(app: &mut App, x: u16, y: u16, mods: KeyModifiers) {
             }
         }
         Drag::ClipEnd { track, idx, orig } => {
-            app.mark("clip end");
+            app.mark_drag();
             let unit = if mods.contains(KeyModifiers::CONTROL) { PPQ } else { bar };
             let end = snap(app.view.tick(x) + app.view.tpc, unit);
             let t = &mut app.song.tracks[*track];
@@ -693,8 +701,7 @@ fn drag(app: &mut App, x: u16, y: u16, mods: KeyModifiers) {
         Drag::LoopRange { from, moved } => {
             let t = app.view.tick(x).max(0);
             if *moved || (t - *from).abs() >= app.view.tpc.max(bar / 2) {
-                app.mark(if *moved { "loop" } else { "" });
-                app.mark("loop");
+                app.mark_drag();
                 *moved = true;
                 let (a, b) = ((*from).min(t), (*from).max(t));
                 app.song.loop_start = a / bar * bar;
@@ -711,33 +718,23 @@ fn drag(app: &mut App, x: u16, y: u16, mods: KeyModifiers) {
             if p != *last {
                 *last = p;
                 app.roll.pitch = p;
-                app.preview(p, 100);
+                app.strike(p, 100);
             }
         }
+        _ => {}
     }
     app.drag = d;
 }
 
 fn up(app: &mut App) {
+    log_drag(app);
     match std::mem::replace(&mut app.drag, Drag::None) {
-        Drag::Notes { moved, was_new, .. } => {
-            if moved {
-                settle(app);
-            }
-            if was_new || !moved {
-                // A single clicked note is not left selected.
-                deselect_single(app);
-            }
-        }
-        Drag::Size { .. } => {
-            settle(app);
-            deselect_single(app);
-        }
+        d if in_roll(&d) => roll::up(app, d),
         // The result of an edit is heard at once, unless the song is playing.
         Drag::Handle { .. } | Drag::Param { r: Ref::Patch(..), .. } if app.drums() && !app.playing() => {
             app.audition();
         }
-        Drag::Marquee { .. } => app.roll.anchor = None,
+        Drag::Cell { moved: false, .. } => app.toggle_cell(),
         Drag::LoopRange { from, moved: false } => {
             let bar = app.song.bar();
             app.seek(from / bar * bar);
@@ -746,23 +743,22 @@ fn up(app: &mut App) {
     }
 }
 
-/// After a drag, moved notes replace those that they cover.
-fn settle(app: &mut App) {
-    let Some(i) = app.clip_idx() else { return };
-    let notes = &mut app.song.tracks[app.track].clips[i].notes;
-    let (moved, mut rest): (Vec<_>, Vec<_>) = notes.drain(..).partition(|n| n.sel);
-    moved.into_iter().for_each(|n| place(&mut rest, n));
-    *notes = rest;
-    app.resend();
-}
-
-fn deselect_single(app: &mut App) {
-    if app.clip().is_some_and(|c| c.notes.iter().filter(|n| n.sel).count() == 1) {
-        app.clear_sel();
+/// Writes the result of a drag to the log.
+fn log_drag(app: &App) {
+    match &app.drag {
+        Drag::Param { r, .. } => log!(Song, "set", name = app.def(*r).name, to = app.get(*r)),
+        Drag::Notes { moved: true, .. } => {
+            log!(Song, "move notes", count = app.clip().map_or(0, |c| c.notes.iter().filter(|n| n.sel).count()));
+        }
+        Drag::LoopRange { moved: true, .. } => {
+            log!(Play, "loop", on = app.song.loop_on, from = app.song.loop_start, to = app.song.loop_end);
+        }
+        _ => {}
     }
 }
 
-fn scroll(app: &mut App, hit: Option<Hit>, dir: i32, mods: KeyModifiers) {
+fn scroll(app: &mut App, hit: Option<Hit>, x: u16, dir: i32, mods: KeyModifiers) {
+    log!(Mouse, "wheel", hit = hit, dir = dir, mods = mods);
     let ctrl = mods.contains(KeyModifiers::CONTROL);
     let side = mods.intersects(KeyModifiers::SHIFT | KeyModifiers::ALT);
     if let Modal::List { sel, items, query, .. } = &mut app.modal {
@@ -777,14 +773,26 @@ fn scroll(app: &mut App, hit: Option<Hit>, dir: i32, mods: KeyModifiers) {
         }
         return;
     }
-    if let Modal::Help(s) = &mut app.modal {
-        *s = (*s as i32 + dir).max(0) as u16;
+    if let Modal::Help { sel, top } = &mut app.modal {
+        if matches!(hit, Some(Hit::Section(_))) {
+            let last = overlay::key_sections().len() as i32 - 1;
+            (*sel, *top) = ((*sel as i32 + dir).clamp(0, last) as usize, 0);
+        } else {
+            *top = (*top as i32 + dir).max(0) as usize;
+        }
         return;
     }
     match hit {
         Some(Hit::Act(Act::Tempo)) => {
             let v = app.song.bpm - dir as f32;
             app.set_tempo(v);
+        }
+        Some(Hit::Cell(row, col)) => {
+            app.act(Act::Goto(Pane::Route));
+            app.point_at_cell(row, col);
+            if let Some(r) = app.cell_send() {
+                app.set(r, app.def(r).nudge(app.get(r), -dir as f32 * if ctrl { 1.0 } else { 3.0 }, 100.0));
+            }
         }
         Some(Hit::Param(r, ..)) => {
             app.point_at(r);
@@ -793,35 +801,36 @@ fn scroll(app: &mut App, hit: Option<Hit>, dir: i32, mods: KeyModifiers) {
         }
         Some(Hit::RollGrid | Hit::RollKeys | Hit::RollVel | Hit::RollRuler) => {
             if ctrl {
-                let focus = std::mem::replace(&mut app.focus, Pane::Roll);
-                app.act(if dir < 0 { Act::ZoomIn } else { Act::ZoomOut });
-                app.focus = focus;
+                let v = &mut app.roll.view;
+                v.zoom(v.tick(x.max(v.area.x)), -dir);
             } else if side || hit == Some(Hit::RollRuler) {
                 let v = &mut app.roll.view;
                 v.at = (v.at + dir as i64 * 6 * v.tpc).max(0);
             } else {
-                let max = app.rows().len().saturating_sub(app.roll_height()) as i32;
-                app.roll.top = (app.roll.top as i32 + dir * 2).clamp(0, max.max(0)) as usize;
+                app.roll.top = (app.roll.top as i32 + dir * 2).clamp(0, roll::max_top(app)) as usize;
             }
         }
         Some(Hit::SongLane | Hit::SongRuler) => {
             if ctrl {
-                let focus = std::mem::replace(&mut app.focus, Pane::Song);
-                app.act(if dir < 0 { Act::ZoomIn } else { Act::ZoomOut });
-                app.focus = focus;
+                let v = &mut app.view;
+                v.zoom(v.tick(x.max(v.area.x)), -dir);
             } else {
                 let v = &mut app.view;
                 v.at = (v.at + dir as i64 * 6 * v.tpc).max(0);
             }
         }
         Some(Hit::Header(_)) => app.select_track(app.track as i32 + dir),
-        _ => {}
+        _ => {
+            log!(Mouse, "ignore", hit = hit, error = "no action");
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app::{Cell, Col};
+    use crate::midi::{MidiKind, MidiSlot};
     use crate::music::{Clip, Note, Song};
     use crate::{audio, ui};
     use ratatui::buffer::Buffer;
@@ -855,6 +864,42 @@ mod tests {
     fn notes(a: &App) -> Vec<Note> {
         a.clip().map(|c| c.notes.clone()).unwrap_or_default()
     }
+    fn ctrl(a: &mut App, c: char) {
+        send(a, KeyCode::Char(c), KeyModifiers::CONTROL, KeyEventKind::Press);
+    }
+    /// A press at the first cell, a movement over the others and a release.
+    fn pull(a: &mut App, b: MouseButton, modifiers: KeyModifiers, cells: &[(u16, u16)]) {
+        let mut go = |kind, c: (u16, u16)| {
+            mouse(a, MouseEvent { kind, column: c.0, row: c.1, modifiers });
+            draw(a, 140, 44);
+        };
+        go(Down(b), cells[0]);
+        cells[1..].iter().for_each(|c| go(Drag(b), *c));
+        go(Up(b), cells[cells.len() - 1]);
+        a.last_click = None;
+    }
+    fn double(a: &mut App, x: u16, y: u16) {
+        for kind in [Down(L), Up(L), Down(L), Up(L)] {
+            at(a, kind, x, y);
+        }
+    }
+    /// A roll with an empty clip, the width of a sixteenth, and a cell on the third beat.
+    fn roll() -> (App, u16, u16, u16) {
+        let mut a = app(Song::starter());
+        a.track = 2;
+        press(&mut a, "2");
+        code(&mut a, KeyCode::Enter);
+        code(&mut a, KeyCode::Enter);
+        a.roll.view.tpc = 30;
+        let g = draw_area(&mut a);
+        (a, 4, g.x + 32, g.y + 5)
+    }
+    fn draw_area(a: &mut App) -> Rect {
+        draw(a, 140, 44);
+        a.roll.view.area
+    }
+    const NONE: KeyModifiers = KeyModifiers::NONE;
+    const CTRL: KeyModifiers = KeyModifiers::CONTROL;
     const L: MouseButton = MouseButton::Left;
 
     #[test]
@@ -902,45 +947,208 @@ mod tests {
         code(&mut a, KeyCode::Left);
         press(&mut a, "d");
         assert_eq!(notes(&a).iter().map(|n| n.start).collect::<Vec<_>>(), [0, 480]);
-        press(&mut a, "y");
+        ctrl(&mut a, 'c');
         a.roll.at = 960;
-        press(&mut a, "p");
+        ctrl(&mut a, 'v');
         assert_eq!(notes(&a).iter().map(|n| n.start).collect::<Vec<_>>(), [0, 480, 960]);
     }
 
     #[test]
     fn mouse_adds_moves_resizes_and_erases() {
-        let mut a = app(Song::starter());
-        a.track = 2;
-        press(&mut a, "2");
-        code(&mut a, KeyCode::Enter);
+        let (mut a, c, x, y) = roll();
+        // A single click only moves the cursor.
+        pull(&mut a, L, NONE, &[(x, y)]);
+        assert!(notes(&a).is_empty());
+        assert_eq!(a.roll.at, 960);
+        double(&mut a, x, y);
+        let n = notes(&a);
+        assert_eq!((n.len(), n[0].start, n[0].len), (1, 960, 120));
+        let p = n[0].pitch;
+        pull(&mut a, L, NONE, &[(x + 1, y), (x + 1 + c, y + 1), (x + 1 + c * 2, y + 3)]);
+        assert_eq!((notes(&a)[0].start, notes(&a)[0].pitch), (1200, p - 3));
+        // The end and the start are dragged.
+        let (s, e) = (x + c * 2, x + c * 3 - 1);
+        pull(&mut a, L, NONE, &[(e, y + 3), (e + c * 2, y + 3)]);
+        assert_eq!((notes(&a)[0].start, notes(&a)[0].len), (1200, 360));
+        pull(&mut a, L, NONE, &[(s, y + 3), (s - c, y + 3)]);
+        assert_eq!((notes(&a)[0].start, notes(&a)[0].len), (1080, 480));
+        // Each drag is one undo step.
         press(&mut a, "u");
-        let g = a.roll.view.area;
-        let cells = (120 / a.roll.view.tpc) as u16;
-        let (x, y) = (g.x + cells * 4, g.y + 5);
+        assert_eq!((notes(&a)[0].start, notes(&a)[0].len), (1200, 360));
+        press(&mut a, "uu");
+        assert_eq!((notes(&a)[0].start, notes(&a)[0].len), (960, 120));
+        double(&mut a, x + 1, y);
+        assert!(notes(&a).is_empty());
+        press(&mut a, "u");
+        assert_eq!(notes(&a).len(), 1);
+        pull(&mut a, MouseButton::Right, NONE, &[(x + 12, y), (x - 6, y)]);
+        assert!(notes(&a).is_empty());
+    }
+
+    #[test]
+    fn a_new_note_is_sized_by_the_same_drag() {
+        let (mut a, c, x, y) = roll();
         at(&mut a, Down(L), x, y);
         at(&mut a, Up(L), x, y);
-        let n = notes(&a);
-        assert_eq!((n.len(), n[0].start), (1, 480));
-        let p = n[0].pitch;
-        // From the first cell: move by two steps and three rows.
-        at(&mut a, Down(L), x, y);
-        at(&mut a, Drag(L), x + cells, y + 1);
-        at(&mut a, Drag(L), x + cells * 2, y + 3);
-        at(&mut a, Up(L), x + cells * 2, y + 3);
-        assert_eq!((notes(&a)[0].start, notes(&a)[0].pitch), (720, p - 3));
-        // From the last cell: change the length.
-        let end = x + cells * 3 - 1;
-        at(&mut a, Down(L), end, y + 3);
-        at(&mut a, Drag(L), end + cells * 2, y + 3);
-        at(&mut a, Up(L), end + cells * 2, y + 3);
-        assert_eq!((notes(&a)[0].start, notes(&a)[0].len), (720, 360));
+        pull_on(&mut a, x, y, x + c * 3, y);
+        assert_eq!(notes(&a).iter().map(|n| (n.start, n.len)).collect::<Vec<_>>(), [(960, 480)]);
         press(&mut a, "u");
-        assert_eq!(notes(&a)[0].len, 120);
-        press(&mut a, "u");
-        assert_eq!(notes(&a)[0].start, 480);
-        at(&mut a, Down(MouseButton::Right), x, y);
         assert!(notes(&a).is_empty());
+    }
+    fn pull_on(a: &mut App, x: u16, y: u16, to: u16, ty: u16) {
+        at(a, Down(L), x, y);
+        at(a, Drag(L), to, ty);
+        at(a, Up(L), to, ty);
+    }
+
+    #[test]
+    fn notes_are_selected_moved_and_copied_together() {
+        let (mut a, c, x, y) = roll();
+        for i in 0..3 {
+            double(&mut a, x + i * c * 2, y + i);
+        }
+        let before = notes(&a);
+        // A rectangle that is drawn from an empty cell.
+        pull(&mut a, L, NONE, &[(x - 2, y - 1), (x + c * 3, y + 1)]);
+        assert_eq!(notes(&a).iter().filter(|n| n.sel).count(), 2);
+        // A click with ctrl adds a note and removes it again.
+        let third = (x + c * 4 + 1, y + 2);
+        pull(&mut a, L, CTRL, &[third]);
+        assert_eq!(notes(&a).iter().filter(|n| n.sel).count(), 3);
+        // At the end of the clip, the group stops with its rhythm and pitches unchanged.
+        pull(&mut a, L, NONE, &[third, (x + 80, y + 2)]);
+        let far = notes(&a);
+        assert_eq!(far[2].end(), 1920);
+        for (n, o) in far.iter().zip(&before) {
+            assert_eq!((n.start - far[0].start, n.len, n.pitch), (o.start - before[0].start, o.len, o.pitch));
+        }
+        press(&mut a, "u");
+        pull(&mut a, L, CTRL, &[third]);
+        assert_eq!(notes(&a).iter().filter(|n| n.sel).count(), 2);
+        // A drag with ctrl leaves the originals.
+        pull(&mut a, L, CTRL, &[(x + 1, y), (x + 1, y + 6)]);
+        assert_eq!(notes(&a).len(), 5);
+        assert_eq!(notes(&a).iter().filter(|n| n.sel && n.pitch < before[2].pitch).count(), 2);
+        // Copy and paste of the selection.
+        ctrl(&mut a, 'c');
+        a.roll.at = 0;
+        ctrl(&mut a, 'v');
+        assert_eq!(notes(&a).len(), 7);
+        ctrl(&mut a, 'x');
+        assert_eq!(notes(&a).len(), 5);
+        // A click on an empty cell ends the selection.
+        pull(&mut a, L, NONE, &[(x + 40, y + 9)]);
+        assert!(notes(&a).iter().all(|n| !n.sel));
+    }
+
+    #[test]
+    fn the_grid_can_be_left_with_alt_and_is_found_again() {
+        let (mut a, c, x, y) = roll();
+        double(&mut a, x, y);
+        pull(&mut a, L, KeyModifiers::ALT, &[(x + 1, y), (x + 2, y)]);
+        assert_eq!(notes(&a)[0].start, 990);
+        // The next grid line is closer than a whole step.
+        pull(&mut a, L, NONE, &[(x + 2, y), (x + 2 + c - 1, y)]);
+        assert_eq!(notes(&a)[0].start, 1080);
+    }
+
+    #[test]
+    fn a_dropped_note_replaces_those_that_it_covers() {
+        let (mut a, c, x, y) = roll();
+        double(&mut a, x, y);
+        double(&mut a, x + c * 2, y);
+        // Lengthened over the start of the second note, and shortened again before the release.
+        pull(&mut a, L, NONE, &[(x + 3, y), (x + 3 + c * 3, y), (x + 3 + c, y)]);
+        assert_eq!(notes(&a).iter().map(|n| (n.start, n.len)).collect::<Vec<_>>(), [(960, 240), (1200, 120)]);
+        pull(&mut a, L, NONE, &[(x + 7, y), (x + 7 + c * 2, y)]);
+        assert_eq!(notes(&a).iter().map(|n| (n.start, n.len)).collect::<Vec<_>>(), [(960, 480)]);
+    }
+
+    #[test]
+    fn a_drag_is_reverted_with_esc_and_a_lost_release_ends_it() {
+        let (mut a, _, x, y) = roll();
+        double(&mut a, x, y);
+        let before = notes(&a)[0].clone();
+        at(&mut a, Down(L), x + 1, y);
+        at(&mut a, Drag(L), x + 9, y + 2);
+        assert_ne!(notes(&a)[0].start, before.start);
+        code(&mut a, KeyCode::Esc);
+        assert_eq!((notes(&a)[0].start, notes(&a)[0].pitch), (before.start, before.pitch));
+        at(&mut a, Drag(L), x + 20, y + 2);
+        assert_eq!(notes(&a)[0].start, before.start);
+        at(&mut a, Down(L), x + 1, y);
+        at(&mut a, Moved, x + 9, y + 2);
+        assert!(matches!(a.drag, crate::app::Drag::None));
+    }
+
+    #[test]
+    fn drums_are_drawn_along_a_row() {
+        let mut a = app(Song::starter());
+        a.track = 0;
+        assert!(a.drums());
+        press(&mut a, "2aaB");
+        a.roll.view.tpc = 30;
+        let g = draw_area(&mut a);
+        // The cells between the reports of the pointer are filled as well.
+        pull(&mut a, L, NONE, &[(g.x, g.y + 1), (g.x + 28, g.y + 1)]);
+        assert_eq!(notes(&a).iter().map(|n| n.start).collect::<Vec<_>>(), (0..8).map(|i| i * 120).collect::<Vec<_>>());
+        pull(&mut a, L, NONE, &[(g.x + 1, g.y + 1), (g.x + 14, g.y + 1)]);
+        assert_eq!(notes(&a).len(), 4);
+        press(&mut a, "u");
+        assert_eq!(notes(&a).len(), 8);
+    }
+
+    #[test]
+    fn velocities_of_a_selection_are_moved_together() {
+        let (mut a, c, x, y) = roll();
+        double(&mut a, x, y);
+        double(&mut a, x + c * 2, y);
+        let i = a.clip_idx().unwrap();
+        a.song.tracks[2].clips[i].notes[1].vel = 60;
+        ctrl(&mut a, 'a');
+        let lane = a.hits.iter().find(|h| h.1 == Hit::RollVel).unwrap().0;
+        // The bar is also found from the cell next to it, and ctrl gives fine steps.
+        pull(&mut a, L, CTRL, &[(x + 1, lane.y + 1), (x + 1, lane.y + 3)]);
+        assert_eq!(notes(&a).iter().map(|n| n.vel).collect::<Vec<_>>(), [96, 56]);
+        a.clear_sel();
+        pull(&mut a, L, NONE, &[(x, lane.y)]);
+        assert_eq!(notes(&a).iter().map(|n| n.vel).collect::<Vec<_>>(), [127, 56]);
+    }
+
+    #[test]
+    fn the_view_is_moved_and_zoomed_at_the_pointer() {
+        let (mut a, _, x, y) = roll();
+        let (v, top) = (a.roll.view, a.roll.top);
+        pull(&mut a, MouseButton::Middle, NONE, &[(x, y), (x - 8, y - 3)]);
+        assert_eq!((a.roll.view.at, a.roll.top), (v.at + 240, top + 3));
+        let t = a.roll.view.tick(x);
+        mouse(&mut a, MouseEvent { kind: ScrollUp, column: x, row: y, modifiers: CTRL });
+        assert!(a.roll.view.tpc < 30);
+        assert!((a.roll.view.tick(x) - t).abs() <= 30);
+    }
+
+    #[test]
+    fn copy_and_paste_are_ctrl_c_and_v_everywhere() {
+        let mut s = Song::starter();
+        s.tracks[0].clips = vec![Clip::new(0, 1920)];
+        let mut a = app(s);
+        press(&mut a, "1");
+        ctrl(&mut a, 'c');
+        a.cur = 3840;
+        ctrl(&mut a, 'v');
+        // Some terminals send this in place of the key.
+        a.cur = 7680;
+        paste(&mut a, "text");
+        assert_eq!(a.song.tracks[0].clips.iter().map(|c| c.start).collect::<Vec<_>>(), [0, 3840, 7680]);
+        assert!(!a.quit);
+        a.act(Act::Rename);
+        press(&mut a, "abc");
+        ctrl(&mut a, 'c');
+        ctrl(&mut a, 'v');
+        assert!(matches!(&a.modal, Modal::Text { text, .. } if text == "abcabc"));
+        code(&mut a, KeyCode::Esc);
+        ctrl(&mut a, 'q');
+        assert!(a.quit || !matches!(a.modal, Modal::None));
     }
 
     #[test]
@@ -976,6 +1184,76 @@ mod tests {
         press(&mut a, "g");
         let n = notes(&a);
         assert_eq!(n.iter().map(|n| (n.start, n.pitch)).collect::<Vec<_>>(), [(0, 60), (0, 64), (120, 67)]);
+    }
+
+    #[test]
+    fn notes_can_be_played_during_playback() {
+        use MouseEventKind::{Down, Up};
+        // The song is empty, so that only the played note is heard.
+        let start = |track: usize, keys: &str| {
+            let mut a = app(Song::starter());
+            a.song.tracks.iter_mut().for_each(|t| t.clips.clear());
+            a.track = track;
+            press(&mut a, keys);
+            a.play_from(0, false);
+            std::thread::sleep(std::time::Duration::from_millis(150));
+            assert!(a.playing() && loud(&a) < 1e-4, "{} {}", a.playing(), loud(&a));
+            a
+        };
+        fn loud(a: &App) -> f32 {
+            a.audio.link.shared.scope(2048).iter().fold(0.0, |m, x| m.max(x.abs()))
+        }
+        let heard = |a: &App, what: &str| {
+            std::thread::sleep(std::time::Duration::from_millis(80));
+            assert!(a.playing() && loud(a) > 0.001, "{what}: {}", loud(a));
+        };
+        let mut a = start(1, "2k");
+        press(&mut a, "a");
+        heard(&a, "computer keyboard");
+        for (track, keys, pads) in [(1, "2", false), (0, "3", true)] {
+            let mut a = start(track, keys);
+            let hit = if pads { a.hits.iter().find(|h| matches!(h.1, Hit::Pad(38))) } else { a.hits.iter().find(|h| h.1 == Hit::RollKeys) };
+            let r = hit.unwrap().0;
+            at(&mut a, Down(L), r.x + 1, r.y);
+            heard(&a, if pads { "pad" } else { "piano key" });
+            at(&mut a, Up(L), r.x + 1, r.y);
+        }
+    }
+
+    #[test]
+    fn keyboard_notes_last_until_the_release() {
+        let mut a = app(Song::starter());
+        a.releases = false;
+        a.track = 1;
+        press(&mut a, "k");
+        // The key that enters the mode is still held, and is not a note.
+        send(&mut a, KeyCode::Char('k'), KeyModifiers::NONE, KeyEventKind::Repeat);
+        assert!(a.held.is_empty() && !a.releases);
+        send(&mut a, KeyCode::Char('k'), KeyModifiers::NONE, KeyEventKind::Release);
+        press(&mut a, "ad");
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        a.tick();
+        assert_eq!(a.held.len(), 2);
+        send(&mut a, KeyCode::Char('a'), KeyModifiers::NONE, KeyEventKind::Release);
+        assert_eq!(a.held.iter().map(|h| h.key).collect::<String>(), "d");
+    }
+
+    #[test]
+    fn keyboard_notes_end_without_releases() {
+        let mut a = app(Song::starter());
+        a.releases = false;
+        a.track = 1;
+        press(&mut a, "k");
+        // A release of another key says nothing about letters.
+        send(&mut a, KeyCode::Tab, KeyModifiers::NONE, KeyEventKind::Release);
+        press(&mut a, "a");
+        std::thread::sleep(std::time::Duration::from_millis(600));
+        a.tick();
+        assert_eq!(a.held.len(), 1, "ended before the first repeat");
+        press(&mut a, "a");
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        a.tick();
+        assert!(a.held.is_empty());
     }
 
     #[test]
@@ -1100,6 +1378,284 @@ mod tests {
     }
 
     #[test]
+    fn signals_are_routed_in_the_matrix() {
+        let mut a = app(crate::demo::demo());
+        press(&mut a, "5N");
+        draw(&mut a, 140, 44);
+        assert_eq!(a.here(), Chain::Bus(2));
+        let bus = a.song.buses[2].id;
+        let tracks = a.song.tracks.len();
+        let cell = |a: &App, r: usize, c: usize| spot(a, |h| *h == Hit::Cell(r, c));
+        let click = |a: &mut App, r: usize, c: usize, b: MouseButton| {
+            let at_ = cell(a, r, c);
+            a.last_click = None;
+            at(a, Down(b), at_.x + 1, at_.y);
+            at(a, Up(b), at_.x + 1, at_.y);
+        };
+        // A click makes the bus the output of a track, and a second one ends it.
+        click(&mut a, 0, 3, L);
+        click(&mut a, 1, 3, L);
+        assert_eq!((a.song.tracks[0].route.out, a.song.tracks[1].route.out), (Some(bus), Some(bus)));
+        assert_eq!((a.track, a.on_track()), (1, true));
+        click(&mut a, 1, 3, L);
+        assert_eq!(a.song.tracks[1].route.out, None);
+        // Dragging sets a send, in one undo step, and a right click removes it.
+        let c = cell(&a, 2, 3);
+        let steps = a.undo.len();
+        at(&mut a, Down(L), c.x + 1, c.y);
+        for i in 1..=6 {
+            at(&mut a, Drag(L), c.x + 1, c.y - i);
+        }
+        at(&mut a, Up(L), c.x + 1, c.y - 6);
+        assert!((a.song.tracks[2].route.level(bus) - 0.3).abs() < 0.01 && a.song.tracks[2].route.out.is_none());
+        assert_eq!(a.undo.len(), steps + 1);
+        click(&mut a, 2, 3, MouseButton::Right);
+        assert_eq!(a.song.tracks[2].route.level(bus), 0.0);
+        // A loop is refused: the delay is already sent to the reverb.
+        click(&mut a, tracks + 1, 1, L);
+        assert_eq!(a.song.buses[1].route.out, None);
+        assert!(a.toast.is_some());
+        // With keys: a send, the output, and a disconnection.
+        a.point_at_cell(3, 3);
+        press(&mut a, "+=");
+        assert!((a.song.tracks[3].route.level(bus) - 0.11).abs() < 0.005);
+        code(&mut a, KeyCode::Enter);
+        assert_eq!((a.song.tracks[3].route.out, a.song.tracks[3].route.level(bus)), (Some(bus), 0.0));
+        code(&mut a, KeyCode::Backspace);
+        assert_eq!(a.song.tracks[3].route.out, None);
+        // Commands for tracks are applied to the bus of the row. Its tracks go on to the master.
+        a.point_at_cell(tracks + 2, 0);
+        press(&mut a, "m");
+        assert!(a.song.buses[2].mute && !a.song.tracks[a.track].mute);
+        press(&mut a, "X");
+        assert_eq!((a.song.buses.len(), a.song.tracks[0].route.out), (2, None));
+        ctrl(&mut a, 'z');
+        assert_eq!(a.song.tracks[0].route.out, Some(bus));
+    }
+
+    #[test]
+    fn sidechains_are_made_in_the_sound_pane() {
+        let mut a = app(crate::demo::demo());
+        a.select_track(1);
+        press(&mut a, "3a");
+        press(&mut a, "stereo comp");
+        code(&mut a, KeyCode::Enter);
+        draw(&mut a, 140, 44);
+        let r = spot(&a, |h| *h == Hit::Act(Act::KeyInput));
+        at(&mut a, Down(L), r.x + 1, r.y);
+        at(&mut a, Up(L), r.x + 1, r.y);
+        press(&mut a, "drums");
+        code(&mut a, KeyCode::Enter);
+        let (drums, bass) = (a.song.tracks[0].id, a.song.tracks[1].id);
+        assert_eq!(a.song.tracks[1].fx[0].keys, [drums]);
+        // The drums cannot be controlled by the bass now, which is shown in the matrix.
+        press(&mut a, "5");
+        let cols = a.cols_of_matrix();
+        let col = cols.iter().position(|c| *c == Col::Key(Chain::Track(1), 0)).unwrap();
+        assert_eq!(a.cell_at(Chain::Track(0), cols[col]), Cell::Key);
+        assert_eq!(a.cell_at(Chain::Track(1), cols[col]), Cell::Blocked);
+        a.point_at_cell(2, col);
+        code(&mut a, KeyCode::Enter);
+        let pad = a.song.tracks[2].id;
+        assert_eq!(a.song.tracks[1].fx[0].keys, [drums, pad]);
+        // A source that is connected is disconnected in the list.
+        a.select_track(1);
+        press(&mut a, "3");
+        a.open_device(1);
+        press(&mut a, "cdrums");
+        code(&mut a, KeyCode::Enter);
+        assert_eq!(a.song.tracks[1].fx[0].keys, [pad]);
+        // The output is chosen at the end of the chain. A new bus can be made there.
+        a.select_track(1);
+        press(&mut a, "3");
+        draw(&mut a, 140, 44);
+        let r = spot(&a, |h| *h == Hit::Output(Chain::Track(1)));
+        at(&mut a, Down(L), r.x + 1, r.y);
+        at(&mut a, Up(L), r.x + 1, r.y);
+        press(&mut a, "new bus");
+        code(&mut a, KeyCode::Enter);
+        assert_eq!(a.output_name(Chain::Track(1)), "Bus 1");
+        // The key is removed together with its source.
+        a.select_track(2);
+        press(&mut a, "X");
+        assert_eq!((a.song.tracks[1].id, a.song.tracks[1].fx[0].keys.len()), (bass, 0));
+    }
+
+    #[test]
+    fn buses_are_strips_of_the_mixer() {
+        let mut a = app(crate::demo::demo());
+        press(&mut a, "4");
+        draw(&mut a, 180, 44);
+        let r = spot(&a, |h| *h == Hit::Mute(Chain::Bus(1)));
+        at(&mut a, Down(L), r.x, r.y);
+        assert!(a.song.buses[1].mute && a.on_track());
+        let r = spot(&a, |h| *h == Hit::Strip(Chain::Bus(1)));
+        at(&mut a, Down(L), r.x + 1, r.y);
+        assert_eq!(a.here(), Chain::Bus(1));
+        code(&mut a, KeyCode::Left);
+        code(&mut a, KeyCode::Left);
+        assert_eq!(a.here(), Chain::Track(a.song.tracks.len() - 1));
+        // The sends are below the other parameters.
+        let r = spot(&a, |h| matches!(h, Hit::Param(Ref::Send(Chain::Track(0), 1), ..)));
+        at(&mut a, Down(L), r.x + 2, r.y);
+        at(&mut a, Drag(L), r.x + 4, r.y);
+        at(&mut a, Up(L), r.x + 4, r.y);
+        let reverb = a.song.buses[1].id;
+        assert!(a.song.tracks[0].route.level(reverb) > 0.4);
+        // A preset on a bus for sends has no dry part.
+        a.act(Act::Goto(Pane::Sound));
+        a.select(Chain::Bus(1));
+        press(&mut a, "]");
+        let s = &a.song.buses[1].fx[0];
+        assert_eq!(s.values[s.kind.info().params.iter().position(|d| d.name == "Mix").unwrap()], 1.0);
+    }
+
+    #[test]
+    fn the_key_overview_has_sections() {
+        let mut a = app(Song::starter());
+        let all = overlay::key_sections();
+        let names: std::collections::HashSet<_> = all.iter().map(|s| s.0).collect();
+        assert!(names.len() == all.len() && all.iter().all(|s| !s.1.is_empty()));
+        let state = |a: &App| match a.modal {
+            Modal::Help { sel, top } => (overlay::key_sections()[sel].0, top),
+            _ => ("", 0),
+        };
+        a.act(Act::Goto(Pane::Roll));
+        press(&mut a, "?");
+        assert_eq!(state(&a), ("Piano roll", 0));
+        code(&mut a, KeyCode::Down);
+        assert_eq!(state(&a), ("Sound", 0));
+        code(&mut a, KeyCode::Up);
+        // The last lines are reached, and not more than that.
+        (0..9).for_each(|_| code(&mut a, KeyCode::PageDown));
+        let (_, top) = state(&a);
+        assert_eq!(top, all.iter().find(|s| s.0 == "Piano roll").unwrap().1.len() - 39);
+        let r = spot(&a, |h| *h == Hit::Section(0));
+        at(&mut a, MouseEventKind::Down(MouseButton::Left), r.x, r.y);
+        at(&mut a, MouseEventKind::Up(MouseButton::Left), r.x, r.y);
+        assert_eq!(state(&a), (all[0].0, 0));
+        at(&mut a, MouseEventKind::ScrollDown, r.x, r.y);
+        assert_eq!(state(&a), (all[1].0, 0));
+        // Every section can be selected in the smallest window.
+        for _ in 0..all.len() {
+            draw(&mut a, 40, 12);
+            let Modal::Help { sel, .. } = a.modal else { panic!() };
+            spot(&a, |h| *h == Hit::Section(sel));
+            code(&mut a, KeyCode::Down);
+        }
+        code(&mut a, KeyCode::Esc);
+        assert!(matches!(a.modal, Modal::None));
+    }
+
+    #[test]
+    fn the_sea_goat_is_drawn_over_the_song_only() {
+        let mut a = app(crate::demo::demo());
+        let before = draw(&mut a, 140, 44);
+        let hits = a.hits.len();
+        send(&mut a, KeyCode::Char('g'), KeyModifiers::CONTROL, KeyEventKind::Press);
+        let after = draw(&mut a, 140, 44);
+        let lanes = a.view.area;
+        let changed: Vec<_> = lanes.positions().filter(|p| before[*p] != after[*p]).collect();
+        assert!(changed.len() > 50 && changed.iter().all(|p| p.x >= lanes.right() - 26));
+        assert_eq!(before.diff(&after).len(), changed.len());
+        // The clips behind can still be clicked.
+        assert_eq!(a.hits.len(), hits);
+        send(&mut a, KeyCode::Char('g'), KeyModifiers::CONTROL, KeyEventKind::Press);
+        assert!(draw(&mut a, 140, 44) == before);
+    }
+
+    #[test]
+    fn key_and_scale_are_chosen_from_the_header() {
+        let mut a = app(Song::starter());
+        let (root, scale) = (a.song.root, a.song.scale);
+        for act in [Act::Root, Act::Scale] {
+            let r = spot(&a, |h| *h == Hit::Act(act));
+            at(&mut a, MouseEventKind::Down(MouseButton::Left), r.x, r.y);
+            at(&mut a, MouseEventKind::Up(MouseButton::Left), r.x, r.y);
+            code(&mut a, KeyCode::Down);
+            code(&mut a, KeyCode::Enter);
+            assert!(a.song.root != root && (a.song.scale != scale) == (act == Act::Scale));
+        }
+    }
+
+    #[test]
+    fn midi_effects_are_edited_and_realized() {
+        let mut a = app(Song::starter());
+        let mut c = Clip::new(0, 1920);
+        c.notes = vec![Note::new(0, 960, 57, 100)];
+        a.song.tracks[0].clips = vec![c];
+        let names = |a: &App| a.song.tracks[0].midi.iter().map(|m| m.kind.info().name).collect::<Vec<_>>();
+        a.act(Act::Goto(Pane::Sound));
+        assert_eq!(a.device, 0);
+        for name in ["chord st", "step arp", "note echo"] {
+            press(&mut a, "n");
+            press(&mut a, name);
+            code(&mut a, KeyCode::Enter);
+            draw(&mut a, 140, 44);
+        }
+        assert_eq!(names(&a), ["Chord Stacker", "Step Arpeggiator", "Note Echo"]);
+        // With the pointer, a MIDI effect is moved, but not to the other side of the instrument.
+        let (from, to) = (spot(&a, |h| matches!(h, Hit::Device(2))), spot(&a, |h| matches!(h, Hit::Device(0))));
+        at(&mut a, Down(L), from.x + 1, from.y);
+        at(&mut a, Drag(L), to.x, to.y);
+        at(&mut a, Up(L), to.x, to.y);
+        assert_eq!(names(&a), ["Note Echo", "Chord Stacker", "Step Arpeggiator"]);
+        assert_eq!(a.device, 0);
+        ctrl(&mut a, 'z');
+        a.open_device(2);
+        assert!(!a.can_move_fx(3));
+        // Another kind, a parameter, bypass and removal.
+        press(&mut a, "I");
+        press(&mut a, "ratchet");
+        code(&mut a, KeyCode::Enter);
+        assert_eq!(names(&a)[2], "Note Ratchet");
+        a.act(Act::Bypass);
+        assert!(!a.song.tracks[0].midi[2].on);
+        code(&mut a, KeyCode::Delete);
+        assert_eq!(names(&a), ["Chord Stacker", "Step Arpeggiator"]);
+        // Only the first one is realized while it is selected.
+        a.open_device(0);
+        press(&mut a, "R");
+        assert_eq!((names(&a), notes(&a).len()), (vec!["Step Arpeggiator"], 3));
+        a.act(Act::Goto(Pane::Song));
+        press(&mut a, "R");
+        assert_eq!((names(&a).len(), notes(&a).len()), (0, 8));
+        assert!(matches!(a.current(), Some(Device::Synth(0))));
+        press(&mut a, "R");
+        ctrl(&mut a, 'z');
+        ctrl(&mut a, 'z');
+        assert_eq!((names(&a).len(), notes(&a).len()), (2, 1));
+        // The instrument stays selected on a track with another number of MIDI effects.
+        a.open_device(2);
+        assert!(matches!(a.current(), Some(Device::Synth(0))));
+        a.select_track(1);
+        assert!(matches!(a.current(), Some(Device::Synth(1))));
+        a.select_track(0);
+        assert!(matches!(a.current(), Some(Device::Synth(0))));
+    }
+
+    #[test]
+    fn held_keys_pass_through_midi_effects() {
+        let mut a = app(Song::starter());
+        a.key_down('a');
+        assert_eq!(a.played_notes(), []);
+        a.key_up('a');
+        a.song.tracks[0].midi = vec![MidiSlot::new(MidiKind::Arpeggiator, 0)];
+        a.key_down('a');
+        let low = a.roll.pitch;
+        a.key_down('d');
+        let high = a.roll.pitch;
+        a.key_up('a');
+        assert_eq!(a.played_notes(), [(low, false), (high, true)]);
+        // The key is also released when the effect was removed in the meantime.
+        a.song.tracks[0].midi.clear();
+        a.key_up('d');
+        assert_eq!(a.played_notes(), [(low, false), (high, false)]);
+        a.act(Act::Panic);
+        assert_eq!(a.played_notes(), []);
+    }
+
+    #[test]
     fn effects_are_moved_and_swapped() {
         let mut a = app(Song::starter());
         a.act(Act::Goto(Pane::Sound));
@@ -1188,7 +1744,9 @@ mod tests {
         // Random settings, the clipboard and the sound list change only the selected pad.
         press(&mut a, "g");
         assert_eq!(changed(&start, &values(&a)), ["Snare"]);
-        press(&mut a, "y}p");
+        ctrl(&mut a, 'c');
+        press(&mut a, "}");
+        ctrl(&mut a, 'v');
         assert_eq!(changed(&start, &values(&a)), ["Snare", "Slap"]);
         press(&mut a, "P");
         press(&mut a, "slap studio");
@@ -1222,7 +1780,7 @@ mod tests {
         let all = synths.chain(effects).flat_map(|(s, f)| (0..count(s, f)).map(move |i| (s, f, i)));
         for (synth, fx, preset) in all {
             let mut a = app(Song::starter());
-            a.on_master = false;
+            a.place = Place::Track;
             a.track = 0;
             a.act(Act::Goto(Pane::Sound));
             a.song.tracks[0].fx.clear();
@@ -1313,16 +1871,20 @@ mod tests {
     fn no_command_panics() {
         let empty = Song::empty();
         for song in [empty, Song::starter(), crate::demo::demo()] {
-            for (pane, master) in [
-                (Pane::Song, false),
-                (Pane::Roll, false),
-                (Pane::Sound, false),
-                (Pane::Sound, true),
-                (Pane::Mix, false),
-                (Pane::Mix, true),
+            for (pane, place) in [
+                (Pane::Song, Place::Track),
+                (Pane::Roll, Place::Track),
+                (Pane::Sound, Place::Track),
+                (Pane::Sound, Place::Bus(0)),
+                (Pane::Sound, Place::Master),
+                (Pane::Mix, Place::Track),
+                (Pane::Mix, Place::Bus(1)),
+                (Pane::Mix, Place::Master),
+                (Pane::Route, Place::Track),
+                (Pane::Route, Place::Bus(1)),
             ] {
                 let mut a = app(song.clone());
-                a.on_master = master;
+                a.place = place;
                 a.act(Act::Goto(pane));
                 for round in 0..3 {
                     for b in crate::actions::BINDS {
@@ -1351,15 +1913,23 @@ mod tests {
         let mut a = app(crate::demo::demo());
         for i in 0..6000 {
             if i % 60 == 0 {
-                a.act([Act::Goto(Pane::Roll), Act::Goto(Pane::Sound), Act::Goto(Pane::Mix), Act::Half, Act::Fold][r.below(5)]);
+                a.act([Act::Goto(Pane::Roll), Act::Goto(Pane::Sound), Act::Goto(Pane::Mix), Act::Goto(Pane::Route), Act::Half, Act::Fold][r.below(6)]);
             }
             let (x, y) = (r.below(140) as u16, 2 + r.below(42) as u16);
-            let b = [L, L, MouseButton::Right][r.below(3)];
-            let kind = [Down(b), Drag(b), Drag(b), Up(b), ScrollUp, ScrollDown][r.below(6)];
-            let modifiers = [KeyModifiers::NONE, KeyModifiers::SHIFT, KeyModifiers::CONTROL][r.below(3)];
+            let b = [L, L, MouseButton::Right, MouseButton::Middle][r.below(4)];
+            let kind = [Down(b), Drag(b), Drag(b), Up(b), ScrollUp, ScrollDown, Moved][r.below(7)];
+            let modifiers = [NONE, KeyModifiers::SHIFT, CTRL, KeyModifiers::ALT][r.below(4)];
             mouse(&mut a, MouseEvent { kind, column: x, row: y, modifiers });
             a.modal = Modal::None;
+            a.pull.1 -= std::time::Duration::from_secs(1);
+            roll::tick(&mut a);
             draw(&mut a, 140, 44);
+            // There is never a loop.
+            let ids = a.song.sources();
+            let order: Vec<u32> = a.song.order().into_iter().map(|i| ids[i]).collect();
+            let at = |id: u32| order.iter().position(|o| *o == id).unwrap();
+            assert!(a.song.signals().iter().all(|(from, to)| at(*from) < at(*to)), "loop");
+            assert!(a.song.tracks.iter().flat_map(|t| &t.clips).flat_map(|c| &c.notes).all(|n| n.start >= 0 && n.len > 0));
             for t in &a.song.tracks {
                 assert!(t.clips.windows(2).all(|w| w[0].end() <= w[1].start), "clips overlap");
             }

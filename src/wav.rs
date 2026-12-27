@@ -31,14 +31,15 @@ fn header(data: u32) -> Vec<u8> {
 pub fn export(song: &Song, path: &Path, progress: &AtomicU32) -> Result<f32, String> {
     let mut song = song.clone();
     song.loop_on = false;
-    let end = song.end();
-    if end == 0 {
+    if song.end() == 0 {
         return Err("the song is empty".into());
     }
     let sr = RATE as f32;
     let (mut engine, mut link) = pair(sr);
     let send = |link: &mut crate::engine::Link, c| link.cmds.push(c).map_err(|_| "queue full".to_string());
-    send(&mut link, Cmd::Plan(Plan::new(&song, &Known::default(), sr, false)))?;
+    let plan = Plan::new(&song, &Known::default(), sr, false);
+    let end = song.end().max(plan.end());
+    send(&mut link, Cmd::Plan(plan))?;
     // The gains are settled before the first note, and the limiter delay is removed.
     let mut warm = vec![0.0f32; RATE as usize / 5 * 2];
     engine.process(&mut warm, 2, |x| x);
@@ -72,6 +73,32 @@ pub fn export(song: &Song, path: &Path, progress: &AtomicU32) -> Result<f32, Str
     f.flush().map_err(io)?;
     drop(f);
     std::fs::rename(&tmp, path).map_err(io)?;
+    log!(File, "write", path = path.display().to_string(), size = done * 6, secs = done as f32 / sr);
     progress.store(100, Relaxed);
     Ok(done as f32 / sr)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::midi::{MidiKind, MidiSlot};
+    use crate::music::{Clip, Note};
+    use crate::synth::Kind;
+
+    #[test]
+    fn echoes_after_the_last_clip_are_exported() {
+        let mut s = Song::empty();
+        s.add_track(Kind::ALL[0], 0);
+        let mut c = Clip::new(0, 480);
+        c.notes = vec![Note::new(0, 60, 60, 100)];
+        s.tracks[0].clips = vec![c];
+        // One echo after a whole bar, with silence before it.
+        let mut echo = MidiSlot::new(MidiKind::Echo, 0);
+        (echo.values[0], echo.values[1]) = (0.0, 1.0);
+        s.tracks[0].midi = vec![echo];
+        let path = std::env::temp_dir().join(format!("sgtune-echo-{}.wav", std::process::id()));
+        let secs = export(&s, &path, &AtomicU32::new(0));
+        std::fs::remove_file(&path).unwrap();
+        assert!(secs.unwrap() > 1980.0 / PPQ as f32 * 60.0 / s.bpm);
+    }
 }

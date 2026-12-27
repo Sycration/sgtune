@@ -32,7 +32,7 @@ pub const GRAPHS: &[Graph] = &[
             .span(0.784, 0.65),
     ])
     .look(Look::Area),
-    adsr_graph!("Env", "Attack", "Decay", "Sustain", "Release"),
+    adsr_graph!("Env", 0, "Attack", "Decay", "Sustain", "Release"),
 ];
 
 /// The position in the source during the first 0.5 s of a note, with the scan that moves it.

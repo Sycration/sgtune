@@ -1,10 +1,12 @@
 //! The song model: tracks, clips and notes. All times are in ticks.
 
 use crate::fx::{FxKind, MAX_CHAIN, Slot};
+use crate::midi::MidiSlot;
+use crate::routing::{Bus, MAX_BUSES, Route, default_buses};
 use crate::params::{self, Curve, Defs, Unit, p, pct};
 use crate::synth::{Kind, Patch};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 pub const PPQ: i64 = 480;
 pub const MAX_TRACKS: usize = 32;
@@ -52,6 +54,43 @@ impl Note {
     pub fn end(&self) -> i64 {
         self.start + self.len
     }
+    /// The same note some semitones higher, or `None` outside of the MIDI range.
+    pub fn shifted(&self, semis: i32) -> Option<Self> {
+        let pitch = u8::try_from(self.pitch as i32 + semis).ok().filter(|p| *p < 128)?;
+        Some(Self { pitch, ..self.clone() })
+    }
+    /// The same note with its velocity times `x`.
+    pub fn scaled(&self, x: f32) -> Self {
+        Self { vel: (self.vel as f32 * x).round().clamp(1.0, 127.0) as u8, ..self.clone() }
+    }
+}
+
+/// A root and a scale, as an index into [`SCALES`].
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Key {
+    pub root: u8,
+    pub scale: u8,
+}
+
+impl Key {
+    pub fn contains(&self, pitch: u8) -> bool {
+        SCALES[self.scale as usize].1.contains(&((pitch + 12 - self.root) % 12))
+    }
+
+    /// The pitch `n` scale degrees above `pitch`, or `None` outside of the MIDI range. An
+    /// out-of-scale pitch is first moved down.
+    pub fn degree(&self, pitch: u8, n: i32) -> Option<u8> {
+        u8::try_from(self.degree_at(pitch, n)).ok().filter(|p| *p < 128)
+    }
+
+    fn degree_at(&self, pitch: u8, n: i32) -> i32 {
+        let deg = SCALES[self.scale as usize].1;
+        let rel = pitch as i32 - self.root as i32;
+        let (oct, pc) = (rel.div_euclid(12), rel.rem_euclid(12) as u8);
+        let i = deg.iter().rposition(|d| *d <= pc).unwrap_or(0) as i32 + n;
+        let l = deg.len() as i32;
+        self.root as i32 + (oct + i.div_euclid(l)) * 12 + deg[i.rem_euclid(l) as usize] as i32
+    }
 }
 
 /// A pattern of `len` ticks, repeated to fill `span` ticks of the timeline.
@@ -73,6 +112,21 @@ impl Clip {
     pub fn has(&self, t: i64) -> bool {
         t >= self.start && t < self.end()
     }
+    /// The notes with all repeats of the pattern, in ticks of the song. They are cut at the end
+    /// of the pattern and of the clip.
+    pub fn unrolled(&self) -> Vec<Note> {
+        let mut out = vec![];
+        let mut base = self.start;
+        while base < self.end() {
+            for n in self.notes.iter().filter(|n| n.start < self.len && base + n.start < self.end()) {
+                let start = base + n.start;
+                let end = (start + n.len).min(base + self.len).min(self.end());
+                out.push(Note { start, len: end - start, sel: false, ..n.clone() });
+            }
+            base += self.len;
+        }
+        out
+    }
 }
 
 pub const MIX: Defs = &[
@@ -80,30 +134,19 @@ pub const MIX: Defs = &[
     p("mix", "Pan", -1.0, 1.0, 0.0, Curve::Lin, Unit::Pan),
     p("mix", "Tone", -1.0, 1.0, 0.0, Curve::Lin, Unit::Pct),
     pct("mix", "Duck", 0.0),
-    pct("mix", "Delay", 0.0),
-    pct("mix", "Reverb", 0.1),
 ];
 pub mod mix {
     pub const LEVEL: usize = 0;
     pub const PAN: usize = 1;
     pub const TONE: usize = 2;
     pub const DUCK: usize = 3;
-    pub const DELAY: usize = 4;
-    pub const REVERB: usize = 5;
 }
 
 pub const MASTER: Defs = &[p("Master", "Level", -60.0, 6.0, 0.0, Curve::Lin, Unit::Db)];
 
-/// The two shared effects that are fed by the strips.
-pub const SENDS: [FxKind; 2] = [FxKind::Delay, FxKind::Reverb];
-
-fn default_sends() -> Vec<Slot> {
-    SENDS.map(|k| Slot::new(0, k, 0).with("echo.mix", 1.0).with("room.mix", 1.0)).into()
-}
-
 macro_rules! map_serde {
     ($m:ident, $defs:expr) => {
-        mod $m {
+        pub mod $m {
             use super::*;
             pub fn serialize<S: serde::Serializer>(v: &[f32], s: S) -> Result<S::Ok, S::Error> {
                 params::to_map($defs, v).serialize(s)
@@ -119,22 +162,32 @@ map_serde!(master_serde, MASTER);
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Track {
-    #[serde(skip)]
+    /// Unique among tracks and buses; 0 in old files.
+    #[serde(default)]
     pub id: u32,
     pub name: String,
     pub color: u8,
     pub patch: Patch,
     #[serde(with = "mix_serde")]
     pub mix: Vec<f32>,
+    /// MIDI effects between the clips and the instrument, in order.
+    #[serde(default)]
+    pub midi: Vec<MidiSlot>,
     /// Effects between the instrument and the mixer strip, in order.
     #[serde(default)]
     pub fx: Vec<Slot>,
+    #[serde(default)]
+    pub route: Route,
     pub mute: bool,
     pub solo: bool,
     pub clips: Vec<Clip>,
 }
 
 impl Track {
+    /// The notes of all clips with their repeats, in ticks of the song, before MIDI effects.
+    pub fn notes(&self) -> Vec<Note> {
+        self.clips.iter().flat_map(Clip::unrolled).collect()
+    }
     pub fn clip_at(&self, t: i64) -> Option<usize> {
         self.clips.iter().position(|c| c.has(t))
     }
@@ -194,9 +247,9 @@ pub struct Song {
     pub vibe: u32,
     #[serde(with = "master_serde")]
     pub master: Vec<f32>,
-    /// Always two slots, with the kinds in `SENDS`.
-    #[serde(default = "default_sends")]
-    pub sends: Vec<Slot>,
+    /// See [`crate::routing`].
+    #[serde(default)]
+    pub buses: Vec<Bus>,
     /// The master chain, before the level and the limiter.
     #[serde(default)]
     pub fx: Vec<Slot>,
@@ -218,10 +271,10 @@ impl Song {
             loop_end: PPQ * 16,
             vibe: 1,
             master: params::defaults(MASTER),
-            sends: default_sends(),
+            buses: default_buses([1, 2]),
             fx: vec![Slot::new(0, FxKind::Compressor, 1)],
             tracks: vec![],
-            next_id: 1,
+            next_id: 3,
         };
         s.assign_ids();
         s
@@ -232,9 +285,10 @@ impl Song {
         self.next_id - 1
     }
 
+    /// The slots of all tracks, all buses and the master.
     pub fn slots_mut(&mut self) -> impl Iterator<Item = &mut Slot> {
         let tracks = self.tracks.iter_mut().flat_map(|t| &mut t.fx);
-        self.sends.iter_mut().chain(&mut self.fx).chain(tracks)
+        tracks.chain(self.buses.iter_mut().flat_map(|b| &mut b.fx)).chain(&mut self.fx)
     }
 
     /// Gives an id to every slot without one.
@@ -255,28 +309,27 @@ impl Song {
         self.tracks.iter().flat_map(|t| &t.clips).map(Clip::end).max().unwrap_or(0)
     }
 
+    pub fn key(&self) -> Key {
+        Key { root: self.root, scale: self.scale }
+    }
+
     pub fn in_scale(&self, pitch: u8) -> bool {
-        SCALES[self.scale as usize].1.contains(&((pitch + 12 - self.root) % 12))
+        self.key().contains(pitch)
     }
 
     /// The pitch `n` scale degrees above `pitch`; an out-of-scale pitch is first moved down.
     pub fn degree_up(&self, pitch: u8, n: i32) -> u8 {
-        let deg = SCALES[self.scale as usize].1;
-        let rel = pitch as i32 - self.root as i32;
-        let (oct, pc) = (rel.div_euclid(12), rel.rem_euclid(12) as u8);
-        let i = deg.iter().rposition(|d| *d <= pc).unwrap_or(0) as i32 + n;
-        let l = deg.len() as i32;
-        let v = self.root as i32 + (oct + i.div_euclid(l)) * 12 + deg[i.rem_euclid(l) as usize] as i32;
-        v.clamp(0, 127) as u8
+        self.key().degree_at(pitch, n).clamp(0, 127) as u8
     }
 
     pub fn add_track(&mut self, kind: Kind, preset: usize) -> usize {
         let used: Vec<u8> = self.tracks.iter().map(|t| t.color).collect();
         let color = (0..8).min_by_key(|c| used.iter().filter(|u| *u == c).count()).unwrap_or(0);
         let (name, patch) = Patch::preset(kind, preset);
-        let mut mix = params::defaults(MIX);
-        if kind.is_drums() {
-            mix[mix::REVERB] = 0.03;
+        let mix = params::defaults(MIX);
+        let mut route = Route::default();
+        if let Some(reverb) = self.bus_with(FxKind::Reverb) {
+            route.set_level(reverb, if kind.is_drums() { 0.03 } else { 0.1 });
         }
         let id = self.new_id();
         self.tracks.push(Track {
@@ -285,7 +338,9 @@ impl Song {
             color,
             patch,
             mix,
+            midi: vec![],
             fx: vec![],
+            route,
             mute: false,
             solo: false,
             clips: vec![],
@@ -305,9 +360,30 @@ impl Song {
         serde_json::to_string(self).expect("the song model contains only serializable types")
     }
 
+    /// Makes buses of the fixed delay and reverb sends in files from before there were buses.
+    fn add_old_sends(&mut self, file: &serde_json::Value) {
+        let ids = [self.new_id(), self.new_id()];
+        self.buses = default_buses(ids);
+        let slots = file.get("sends").and_then(|s| Vec::<Slot>::deserialize(s).ok()).unwrap_or_default();
+        for (b, s) in self.buses.iter_mut().zip(slots) {
+            if s.kind == b.fx[0].kind {
+                // A send was silent while its effect was off.
+                b.mute = !s.on;
+                b.fx = vec![Slot { on: true, ..s }];
+            }
+        }
+        for (i, t) in self.tracks.iter_mut().enumerate() {
+            for (id, name, def) in [(ids[0], "mix.delay", 0.0), (ids[1], "mix.reverb", 0.1)] {
+                let v = file["tracks"][i]["mix"].get(name).and_then(|v| v.as_f64()).map_or(def, |v| v as f32);
+                t.route.set_level(id, v.clamp(0.0, 1.0));
+            }
+        }
+    }
+
     /// Parses a file and repairs any value that is out of range.
     pub fn from_json(text: &str) -> Result<Self, String> {
-        let mut s: Song = serde_json::from_str(text).map_err(|e| e.to_string())?;
+        let file: serde_json::Value = serde_json::from_str(text).map_err(|e| e.to_string())?;
+        let mut s = Song::deserialize(&file).map_err(|e| e.to_string())?;
         s.bpm = if s.bpm.is_finite() { s.bpm.clamp(30.0, 300.0) } else { 120.0 };
         s.beats = s.beats.clamp(1, 12);
         s.root %= 12;
@@ -316,9 +392,9 @@ impl Song {
         s.loop_start = s.loop_start.clamp(0, MAX_TICK - PPQ);
         s.loop_end = s.loop_end.clamp(s.loop_start + PPQ / 4, MAX_TICK);
         s.tracks.truncate(MAX_TRACKS);
-        for (i, t) in s.tracks.iter_mut().enumerate() {
-            t.id = i as u32 + 1;
+        for t in &mut s.tracks {
             t.color %= 8;
+            t.midi.truncate(MAX_CHAIN);
             t.fx.truncate(MAX_CHAIN);
             t.clips.retain(|c| c.len > 0 && c.span > 0 && c.start >= 0 && c.start < MAX_TICK);
             t.clips.sort_by_key(|c| c.start);
@@ -338,11 +414,26 @@ impl Song {
                 ok
             });
         }
-        if s.sends.iter().map(|x| x.kind).ne(SENDS) {
-            s.sends = default_sends();
+        s.buses.truncate(MAX_BUSES);
+        for b in &mut s.buses {
+            b.color %= 8;
+            b.fx.truncate(MAX_CHAIN);
         }
         s.fx.truncate(MAX_CHAIN);
-        s.next_id = s.tracks.len() as u32 + 1;
+        // Ids that are missing or used twice are replaced.
+        let mut next = s.sources().into_iter().max().unwrap_or(0).min(u32::MAX / 2) + 1;
+        let mut seen = HashSet::from([0]);
+        for id in s.tracks.iter_mut().map(|t| &mut t.id).chain(s.buses.iter_mut().map(|b| &mut b.id)) {
+            if *id > u32::MAX / 2 || !seen.insert(*id) {
+                *id = next;
+                next += 1;
+            }
+        }
+        s.next_id = next;
+        if file.get("buses").is_none() {
+            s.add_old_sends(&file);
+        }
+        s.repair_links();
         s.assign_ids();
         Ok(s)
     }
@@ -402,13 +493,50 @@ mod tests {
     }
 
     #[test]
+    fn old_sends_become_buses() {
+        let mut v = serde_json::to_value(Song::starter()).unwrap();
+        v.as_object_mut().unwrap().remove("buses");
+        let slot = |k, on| serde_json::to_value(Slot { on, ..Slot::new(0, k, 1) }).unwrap();
+        v["sends"] = vec![slot(FxKind::Delay, false), slot(FxKind::Reverb, true)].into();
+        for t in v["tracks"].as_array_mut().unwrap() {
+            t.as_object_mut().unwrap().remove("route");
+            t.as_object_mut().unwrap().remove("id");
+        }
+        v["tracks"][1]["mix"]["mix.delay"] = 0.5.into();
+        v["tracks"][1]["mix"]["mix.reverb"] = 0.25.into();
+        let s = Song::from_json(&v.to_string()).unwrap();
+        assert_eq!(s.sources().iter().collect::<HashSet<_>>().len(), 6);
+        let (delay, reverb) = (s.buses[0].id, s.buses[1].id);
+        assert_eq!((s.tracks[1].route.level(delay), s.tracks[1].route.level(reverb)), (0.5, 0.25));
+        assert_eq!((s.tracks[2].route.level(delay), s.tracks[2].route.level(reverb)), (0.0, 0.1));
+        assert!(s.buses[0].mute && s.buses[0].fx[0].on && !s.buses[1].mute);
+        assert_eq!(s.buses[1].fx[0].values, Slot::new(0, FxKind::Reverb, 1).values);
+    }
+
+    #[test]
     fn song_survives_a_file_round_trip() {
-        let s = crate::demo::demo();
+        let mut s = crate::demo::demo();
+        s.tracks[1].midi.push(MidiSlot::new(crate::midi::MidiKind::Echo, 1));
+        let bus = s.add_bus();
+        (s.tracks[2].route.out, s.tracks[2].fx[0].keys) = (Some(s.buses[bus].id), vec![]);
+        let keys = vec![s.tracks[0].id, s.tracks[3].id];
+        s.tracks[1].fx.push(Slot { keys: keys.clone(), ..Slot::new(0, FxKind::Compressor, 0) });
+        s.assign_ids();
         let r = Song::from_json(&s.to_json()).unwrap();
+        assert_eq!(s.sources(), r.sources());
+        assert_eq!(s.signals(), r.signals());
+        assert_eq!(r.tracks[1].fx.last().unwrap().keys, keys);
+        // A file with a single key.
+        let mut v = serde_json::to_value(r.tracks[1].fx.last().unwrap()).unwrap();
+        v.as_object_mut().unwrap().remove("keys");
+        v["key"] = keys[1].into();
+        assert_eq!(Slot::deserialize(v).unwrap().keys, keys[1..]);
+        assert!(s.buses.iter().zip(&r.buses).all(|(a, b)| a.name == b.name && a.route == b.route && a.mix == b.mix));
         assert_eq!(s.tracks.len(), r.tracks.len());
         for (a, b) in s.tracks.iter().zip(&r.tracks) {
             assert_eq!(a.patch.values, b.patch.values);
             assert_eq!(a.mix, b.mix);
+            assert!(a.midi.iter().map(|f| (f.kind, &f.values)).eq(b.midi.iter().map(|f| (f.kind, &f.values))));
             assert!(a.fx.iter().map(|f| &f.values).eq(b.fx.iter().map(|f| &f.values)));
             assert_eq!(a.clips.len(), b.clips.len());
         }

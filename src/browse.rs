@@ -175,6 +175,7 @@ impl Browser {
 
     /// Opens a folder, or the recent songs.
     pub fn go(&mut self, dir: Option<PathBuf>) {
+        log!(File, "browse", job = self.job, dir = dir.as_ref().map(|d| d.display().to_string()));
         let from = self.dir.take();
         self.dir = dir.map(|d| clean(&d));
         self.error = None;
@@ -210,6 +211,7 @@ impl Browser {
             // The songs folder is made by the first save.
             Err(_) if *dir == files::songs_dir() => vec![],
             Err(e) => {
+                log!(File, "read", path = dir.display().to_string(), error = e.to_string());
                 self.error = Some(e.to_string());
                 vec![]
             }
@@ -319,6 +321,7 @@ impl Browser {
             return Out::Stay;
         }
         if let Some(p) = self.replace.take() {
+            log!(File, "choose", job = self.job, path = p.display().to_string());
             return Out::Take(p);
         }
         if let Some(e) = self.selected().filter(|e| e.dir || self.job == Job::Open) {
@@ -328,6 +331,7 @@ impl Browser {
                     self.go(Some(path));
                     Out::Stay
                 } else {
+                    log!(File, "choose", job = self.job, path = path.display().to_string());
                     Out::Take(path)
                 };
             }
@@ -342,8 +346,10 @@ impl Browser {
         }
         if self.job == Job::Open {
             if path.is_file() {
+                log!(File, "choose", job = self.job, path = path.display().to_string());
                 return Out::Take(path);
             }
+            log!(File, "choose", job = self.job, path = path.display().to_string(), error = "not found");
             self.error = Some("not found".into());
             return Out::Stay;
         }
@@ -355,13 +361,16 @@ impl Browser {
             path = s.into();
         }
         if path.is_dir() {
+            log!(File, "choose", job = self.job, path = path.display().to_string(), error = "a folder has this name");
             self.error = Some("a folder has this name".into());
             return Out::Stay;
         }
         if path.exists() && self.own.as_ref() != Some(&path) {
+            log!(File, "replace", path = path.display().to_string());
             self.replace = Some(path);
             return Out::Stay;
         }
+        log!(File, "choose", job = self.job, path = path.display().to_string());
         Out::Take(path)
     }
 
@@ -373,8 +382,10 @@ impl Browser {
     }
 
     fn make(&mut self, name: &str) {
+        log!(File, "new folder", name = name, dir = self.dir.as_ref().map(|d| d.display().to_string()));
         let Some(dir) = self.dir.clone().filter(|_| !name.is_empty()) else { return };
         if is_path(name) {
+            log!(File, "new folder", name = name, error = "not a folder name");
             self.error = Some("not a folder name".into());
             return;
         }
@@ -383,7 +394,10 @@ impl Browser {
         let made = std::fs::create_dir_all(&dir).and_then(|_| std::fs::create_dir(&path));
         match made {
             Ok(()) => self.go(Some(path)),
-            Err(e) => self.error = Some(e.to_string()),
+            Err(e) => {
+                log!(File, "new folder", name = name, error = e.to_string());
+                self.error = Some(e.to_string())
+            }
         }
     }
 
@@ -493,7 +507,7 @@ impl Browser {
                     self.sel = if self.job == Job::Open { self.first() } else { None };
                 }
             }
-            KeyCode::Char('c' | 'q') if ctrl => return Out::Close,
+            KeyCode::Char('q') if ctrl => return Out::Close,
             KeyCode::Char('n') if ctrl => return self.press(Btn::NewFolder),
             KeyCode::Char('t') if ctrl => return self.press(Btn::Sort),
             KeyCode::Char('h') if ctrl => {

@@ -2,6 +2,7 @@
 
 use super::{Control, Ctx, Effect, FxInfo};
 use crate::dsp::db;
+use crate::live::Report;
 use crate::params::{Curve::*, Defs, Unit, p, pct, secs};
 
 const PARAMS: Defs = &[
@@ -15,7 +16,8 @@ const PARAMS: Defs = &[
 
 pub static INFO: FxInfo = FxInfo {
     name: "Stereo Compressor",
-    about: "evens out levels",
+    keyed: true,
+    reductions: 1,
     params: PARAMS,
     presets: &[
         ("Gentle", &[]),
@@ -26,6 +28,11 @@ pub static INFO: FxInfo = FxInfo {
         ("Squash", &[
             ("dynamics.threshold", -30.0), ("dynamics.ratio", 10.0), ("dynamics.attack", 0.002),
             ("dynamics.release", 0.08), ("dynamics.makeup", 11.0), ("dynamics.mix", 0.6),
+        ]),
+        // For a key input, such as a kick drum.
+        ("Sidechain Pump", &[
+            ("dynamics.threshold", -32.0), ("dynamics.ratio", 6.0), ("dynamics.attack", 0.001),
+            ("dynamics.release", 0.16), ("dynamics.makeup", 0.0),
         ]),
     ],
     graphs: crate::graphs::compressor::GRAPHS,
@@ -44,7 +51,7 @@ impl Effect for Compressor {
         self.ctl.par.set(v, jump);
     }
 
-    fn process(&mut self, l: &mut [f32], r: &mut [f32], _: &Ctx) {
+    fn process(&mut self, l: &mut [f32], r: &mut [f32], ctx: &Ctx) {
         let mut at = 0;
         while at < l.len() {
             let n = self.ctl.advance(l.len() - at);
@@ -53,8 +60,9 @@ impl Effect for Compressor {
             let coef = |t: f32| 1.0 - (-1.0 / (t * self.sr)).exp();
             let (att, rel) = (coef(v[2]), coef(v[3]));
             let (makeup, mix) = (db(v[4]), v[5]);
-            for (l, r) in l[at..at + n].iter_mut().zip(&mut r[at..at + n]) {
-                let level = 20.0 * l.abs().max(r.abs()).max(1e-6).log10();
+            for (i, (l, r)) in l[at..at + n].iter_mut().zip(&mut r[at..at + n]).enumerate() {
+                let key = ctx.key(at + i, (*l, *r));
+                let level = 20.0 * key.0.abs().max(key.1.abs()).max(1e-6).log10();
                 let over = level - v[0];
                 // The knee is 6 dB wide.
                 let want = slope * if over <= -3.0 {
@@ -75,5 +83,10 @@ impl Effect for Compressor {
 
     fn reset(&mut self) {
         self.env = 0.0;
+    }
+
+    // The reduction.
+    fn live(&self, out: &mut Report) {
+        out[0] = self.env;
     }
 }

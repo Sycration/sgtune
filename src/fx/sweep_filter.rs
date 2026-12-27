@@ -13,6 +13,7 @@
 
 use super::{Control, Ctx, Effect, FxInfo};
 use crate::dsp::{Svf, SvfK, db, sin1, tanh};
+use crate::live::Report;
 use crate::params::{Curve::*, Defs, Unit, choice, p, pct, secs};
 
 const SYNC: &[&str] = &["Free", "1/1", "1/2", "1/4", "1/8", "1/16", "1/4.", "1/8.", "1/8T", "1/16T"];
@@ -39,7 +40,8 @@ const PARAMS: Defs = &[
 
 pub static INFO: FxInfo = FxInfo {
     name: "Resonant Sweep Filter",
-    about: "lfo and envelope filter",
+    keyed: true,
+    reductions: 0,
     params: PARAMS,
     presets: &[
         ("Slow Sweep", &[("sweep.rate", 0.3), ("filter.reso", 0.5), ("sweep.depth", 0.6)]),
@@ -103,6 +105,7 @@ pub static INFO: FxInfo = FxInfo {
             env: 0.0,
             tick: 0,
             coefs: Default::default(),
+            hz: 0.0,
             ks: 1.0,
         })
     },
@@ -118,6 +121,8 @@ struct SweepFilter {
     /// The position in the control block of 16 frames, in step with the parameters.
     tick: usize,
     coefs: [SvfK; 2],
+    /// The present cutoff of the left channel.
+    hz: f32,
     ks: f32,
 }
 
@@ -155,7 +160,11 @@ impl Effect for SweepFilter {
                 for (ch, c) in self.coefs.iter_mut().enumerate() {
                     let ph = self.phase + if ch == 1 { v[9] / 360.0 } else { 0.0 };
                     let oct = v[8] * 4.0 * lfo(kind, ph) + env_oct;
-                    *c = SvfK::new((v[2] * oct.exp2()).clamp(20.0, self.sr * 0.45), reso, self.sr);
+                    let hz = (v[2] * oct.exp2()).clamp(20.0, self.sr * 0.45);
+                    if ch == 0 {
+                        self.hz = hz;
+                    }
+                    *c = SvfK::new(hz, reso, self.sr);
                 }
                 self.phase = (self.phase + hz * Control::FRAMES as f32 / self.sr).fract();
             }
@@ -171,8 +180,9 @@ impl Effect for SweepFilter {
                 1 => bd * ks,
                 _ => hi,
             };
-            for (l, r) in l[at..at + n].iter_mut().zip(&mut r[at..at + n]) {
-                let key = l.abs().max(r.abs());
+            for (i, (l, r)) in l[at..at + n].iter_mut().zip(&mut r[at..at + n]).enumerate() {
+                let key = ctx.key(at + i, (*l, *r));
+                let key = key.0.abs().max(key.1.abs());
                 let k = if key > self.env { k_attack } else { k_release };
                 self.env += (key - self.env) * k;
                 if self.env < 1e-9 {
@@ -194,5 +204,10 @@ impl Effect for SweepFilter {
     fn reset(&mut self) {
         self.svf = Default::default();
         self.env = 0.0;
+    }
+
+    // The phase of the LFO, and the cutoff of the left channel in Hz.
+    fn live(&self, out: &mut Report) {
+        (out[0], out[1]) = (self.phase, self.hz);
     }
 }

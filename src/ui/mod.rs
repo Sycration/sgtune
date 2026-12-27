@@ -1,11 +1,17 @@
 //! Drawing. All mouse targets are registered here while the frame is drawn.
 
+mod balls;
+mod dance;
+mod meters;
 mod mixer;
 mod browse;
-mod overlay;
+pub mod overlay;
 mod roll;
+mod route;
+mod scope;
 mod song;
 mod sound;
+mod spectrum;
 pub mod theme;
 
 pub use mixer::{fader_pos, fader_value};
@@ -187,6 +193,14 @@ impl Dots {
 }
 
 pub fn draw(app: &mut App, buf: &mut Buffer) {
+    app.live.update(&app.audio.link.shared, app.watch);
+    app.watch = 0;
+    panes(app, buf);
+    // This is set once per frame, since the recording is started again by each change.
+    app.audio.link.shared.watch(app.watch);
+}
+
+fn panes(app: &mut App, buf: &mut Buffer) {
     let area = buf.area;
     let t = &THEMES[app.theme];
     let mut ui = Ui { buf, t };
@@ -219,6 +233,7 @@ pub fn draw(app: &mut App, buf: &mut Buffer) {
         app.hits.push((r, Hit::Pane(app.lower)));
         match app.lower {
             Pane::Mix => mixer::draw(app, &mut ui, r),
+            Pane::Route => route::draw(app, &mut ui, r),
             Pane::Sound => sound::draw(app, &mut ui, r),
             _ => roll::draw(app, &mut ui, r),
         }
@@ -259,17 +274,21 @@ fn transport(app: &mut App, ui: &mut Ui, r: Rect) {
     let bpm = format!("{} bpm", app.song.bpm);
     field(ui, app, &mut x, bpm, if beat { t.bright } else { t.text }, Act::Tempo);
     let s = &app.song;
-    let key = format!("{} {}", NAMES[s.root as usize], SCALES[s.scale as usize].0);
+    // The space is part of the key, so that there is more to click on.
+    let root = format!("{} ", NAMES[s.root as usize]);
+    let scale = SCALES[s.scale as usize].0.to_string();
     let meter_text = format!("{}/4", s.beats);
     let swing = (s.swing > 0.0).then(|| format!("~{:.0}%", s.swing * 100.0));
     field(ui, app, &mut x, meter_text, t.text, Act::Meter);
-    field(ui, app, &mut x, key, t.text, Act::Scale);
+    field(ui, app, &mut x, root, t.text, Act::Root);
+    x -= 2;
+    field(ui, app, &mut x, scale, t.text, Act::Scale);
     if let Some(s) = swing {
         field(ui, app, &mut x, s, t.text, Act::Swing);
     }
 
     let mut tx = 1;
-    for (p, name) in [(Pane::Song, "Song"), (Pane::Roll, "Notes"), (Pane::Sound, "Sound"), (Pane::Mix, "Mix")] {
+    for (p, name) in [(Pane::Song, "Song"), (Pane::Roll, "Notes"), (Pane::Sound, "Sound"), (Pane::Mix, "Mix"), (Pane::Route, "Route")] {
         let w = name.len() as u16 + 2;
         let active = app.focus == p;
         if active {
@@ -293,7 +312,7 @@ fn transport(app: &mut App, ui: &mut Ui, r: Rect) {
     }
     if app.lower == Pane::Roll {
         let r = &app.roll;
-        let s = format!("{}  {}", GRIDS[r.grid].0, STAMPS[r.stamp].0);
+        let s = format!("{}  {}{}", GRIDS[r.grid].0, STAMPS[r.stamp].0, if r.draw { "  draw" } else { "" });
         tx = ui.text(tx, 1, 20, &s, t.text) + 2;
     }
     let left = x.max(tx);
@@ -319,11 +338,32 @@ fn transport(app: &mut App, ui: &mut Ui, r: Rect) {
         // The trace is started at a rising zero crossing, which keeps it steady.
         let need = d.w() as usize * 10;
         let start = (1..x.len() - need).find(|i| x[i - 1] < 0.0 && x[*i] >= 0.0).unwrap_or(0);
-        let v: Vec<f32> = (0..d.w() as usize).map(|i| x[start + i * 10] * 1.5).collect();
+        let mut v: Vec<f32> = (0..d.w() as usize).map(|i| x[start + i * 10]).collect();
+        fill_height(&mut v, &mut app.scope_top);
         d.curve(&v);
         let c = if app.audio.problem.is_some() { t.rec } else { t.accent };
         d.draw(ui, |_, _| c);
     }
+}
+
+/// Scales a trace to the full height, since there are only eight dots. `top` is the highest recent
+/// value. It falls slowly, so that the scale is steady. Below -40 dB, the trace becomes flat.
+fn fill_height(trace: &mut [f32], top: &mut f32) {
+    let peak = trace.iter().fold(0.01f32, |a, v| a.max(v.abs()));
+    *top = peak.max(*top * 0.97);
+    trace.iter_mut().for_each(|v| *v /= *top);
+}
+
+#[test]
+fn quiet_traces_fill_the_height() {
+    let mut top = 0.0;
+    let mut quiet = [0.05, -0.05, 0.0];
+    fill_height(&mut quiet, &mut top);
+    assert_eq!(quiet, [1.0, -1.0, 0.0]);
+    let mut silent = [1e-5; 3];
+    (0..200).for_each(|_| fill_height(&mut [0.0; 3], &mut top));
+    fill_height(&mut silent, &mut top);
+    assert!(silent[0] < 0.01);
 }
 
 /// One parameter as a slider row: name, bar, value.

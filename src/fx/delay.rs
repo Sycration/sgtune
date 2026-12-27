@@ -17,7 +17,8 @@ const PARAMS: Defs = &[
 
 pub static INFO: FxInfo = FxInfo {
     name: "Ping-Pong Delay",
-    about: "tempo-synced echoes",
+    keyed: false,
+    reductions: 0,
     params: PARAMS,
     presets: &[
         ("Dotted Eighth", &[]),

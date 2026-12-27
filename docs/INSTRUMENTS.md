@@ -104,7 +104,6 @@ is used for that parameter in older songs. A range from `-x` to `x` is drawn fro
 ```rust
 pub static INFO: Info = Info {
     name: "Sine Organ",
-    about: "two sines per voice",
     params: PARAMS,
     presets: &[("Plain", &[]), ("Slow", &[("env.attack", 0.8)])],
     pads: &[],
@@ -177,7 +176,7 @@ declared in `src/graphs/<device>.rs`, apart from the audio code, and are referre
 
 ```rust
 pub const GRAPHS: &[Graph] = &[
-    adsr_graph!("Amp env", "Attack", "Decay", "Sustain", "Release"),
+    adsr_graph!("Amp env", 0, "Attack", "Decay", "Sustain", "Release"),
     Graph::new("Env", |v, x| (-6.9 * x * 2.0 / v.get("Decay")).exp() * v.get("Level"), &[
         Handle::new(Some("Decay"), Some("Level"), |v| (v.norm("Decay"), v.get("Level"))),
     ]),
@@ -189,17 +188,47 @@ pub const GRAPHS: &[Graph] = &[
   (`v.get("filter.cutoff")`). In a group, parameters are found by name. `get` is the value and `norm`
   the position on the slider. Several graphs of one group are side by side.
 - **Curve.** It returns the height at a horizontal position, both from 0 to 1. It must agree with
-  the sound. `.look(Look::Area)`, `Look::Wave` and `Look::Bars(n)` give other styles than a line.
+  the sound. `.look(Look::Area)`, `Look::Wave`,
+  `Look::Mirror` and `Look::Bars(n)` give other styles than a line.
 - **Handles.** A handle changes one or two parameters. `at` is its position. During a drag, the
   values are searched for which `at` is below the pointer, so that any scale can be used.
   `.span(x, y)` is the approximate part of the graph that is crossed when a parameter goes through
   its whole range; it is only needed to choose between several values with the same position, and
   is negative when the handle moves to the left or down. Ctrl gives fine steps, and a double-click
   or a right-click resets both parameters.
+- **Activity.** `.now(|v, live, line| …)` draws a vertical line at each position that is given to
+  `line`, such as the present time in an envelope. See [Activity in graphs](#activity-in-graphs).
 - **Room.** Graphs are only shown when all sliders still fit.
 
 `src/graph.rs` contains helpers for envelopes, filters, waves and frequency axes. `eq.rs` and
 `subtractive.rs` in `src/graphs/` are complete examples.
+
+### Activity in graphs
+
+A device reports what it does at present in the optional method `live`, with up to 16 numbers
+whose meaning is defined by the device. It is called on the audio thread after a block, but only
+while the device is shown. Values that do not exist at present are left at NaN.
+
+```rust
+fn live(&self, out: &mut Report) {
+    out[1] = self.lfo; // a phase from 0 to 1
+    if let Some(vo) = self.poly.latest() {
+        out[0] = vo.amp.at(self.par.now[SUSTAIN]);
+    }
+}
+```
+
+`Poly::latest` is the sounding voice with the latest note, and `Env::at` the position in the course
+of an envelope. The graphs refer to the position of a value in the report:
+
+| Graph | Line |
+|---|---|
+| `adsr_graph!("Amp env", 0, "Attack", …)` | At the present position of the envelope in value 0 |
+| `lfo_graph!("LFO", 1, "Rate", height, ["Depth"], sine)` | At the present phase, from value 1 |
+| `.now(\|_, live, line\| live.get(2).into_iter().for_each(\|hz\| line(hz_pos(hz))))` | At a frequency |
+| `.now(\|_, live, line\| live.cycle(1, 2.0).into_iter().for_each(line))` | In a graph with 2 cycles |
+
+The test `lines_are_shown` fails if a graph with a line never shows it during a note.
 
 ## Drum instruments
 

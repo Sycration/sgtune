@@ -49,7 +49,8 @@ const PARAMS: Defs = &[
 
 pub static INFO: FxInfo = FxInfo {
     name: "Shimmer Reverb",
-    about: "pitch-climbing reverb tails",
+    keyed: false,
+    reductions: 0,
     params: PARAMS,
     presets: &[
         ("Angel Choir", &[]),
@@ -416,12 +417,12 @@ mod tests {
             let mut e = s.build(SR);
             let mut rng = crate::dsp::Rng::new(5);
             let (mut l, mut r): (Vec<f32>, Vec<f32>) = (0..24000).map(|_| (rng.bi() * 0.5, rng.bi() * 0.5)).unzip();
-            e.process(&mut l, &mut r, &Ctx { bpm: 120.0 });
+            e.process(&mut l, &mut r, &Ctx::new(120.0));
             let mut level = vec![];
             for _ in 0..40 {
                 let (mut l, mut r) = (vec![0.0; 48000], vec![0.0; 48000]);
                 for (l, r) in l.chunks_mut(64).zip(r.chunks_mut(64)) {
-                    e.process(l, r, &Ctx { bpm: 120.0 });
+                    e.process(l, r, &Ctx::new(120.0));
                 }
                 assert!(l.iter().all(|x| x.is_finite() && x.abs() < 2.0));
                 level.push(rms(&l));
@@ -457,7 +458,7 @@ mod tests {
             let mut l: Vec<f32> = (0..96000).map(|i| (std::f32::consts::TAU * 220.0 * i as f32 / SR).sin() * 0.3).collect();
             let mut r = l.clone();
             for (l, r) in l.chunks_mut(64).zip(r.chunks_mut(64)) {
-                e.process(l, r, &Ctx { bpm: 120.0 });
+                e.process(l, r, &Ctx::new(120.0));
             }
             let sp = crate::dsp::spectrum(&l[l.len() - 32768..]);
             let bin = |hz: f32| (hz * 32768.0 / SR) as usize;

@@ -7,6 +7,7 @@
 //! All positions are from 0 to 1: `x` from the left and `y` from the bottom. Values outside of
 //! this range are drawn at the edge.
 
+use crate::live::Live;
 use crate::params::ParamDef;
 use std::f32::consts::TAU;
 use std::ops::Index;
@@ -53,6 +54,8 @@ pub enum Look {
     Line,
     /// The area between the line and the bottom. For spectra and responses.
     Area,
+    /// The area between the line and its mirror image at the middle. For outlines, such as a floor plan.
+    Mirror,
     /// Lines from the middle to the value. For waveforms and values with a sign.
     Wave,
     /// This number of separate bars from the bottom. The curve is read at the centre of each bar,
@@ -69,14 +72,36 @@ pub struct Graph {
     /// The height at a horizontal position.
     pub curve: fn(v: &View, x: f32) -> f32,
     pub handles: &'static [Handle],
+    /// Calls the function with the horizontal positions at which the device is at present, such as
+    /// the time in an envelope. A vertical line is drawn at each.
+    pub now: Option<fn(v: &View, live: &Live, line: &mut dyn FnMut(f32))>,
+    pub act: Option<Act>,
+}
+
+/// The effect of a curve on the present signal. The area between the curve and the one of an
+/// unchanged signal is filled where the effect is active.
+#[derive(Clone, Copy)]
+pub struct Act {
+    /// The curve without the effect.
+    pub rest: fn(v: &View, x: f32) -> f32,
+    /// The part of the horizontal axis that is filled.
+    pub span: fn(v: &View, live: &Live) -> Option<(f32, f32)>,
 }
 
 impl Graph {
     pub const fn new(group: &'static str, curve: fn(&View, f32) -> f32, handles: &'static [Handle]) -> Self {
-        Self { group, look: Look::Line, curve, handles }
+        Self { group, look: Look::Line, curve, handles, now: None, act: None }
     }
     pub const fn look(mut self, look: Look) -> Self {
         self.look = look;
+        self
+    }
+    pub const fn now(mut self, now: fn(&View, &Live, &mut dyn FnMut(f32))) -> Self {
+        self.now = Some(now);
+        self
+    }
+    pub const fn act(mut self, rest: fn(&View, f32) -> f32, span: fn(&View, &Live) -> Option<(f32, f32)>) -> Self {
+        self.act = Some(Act { rest, span });
         self
     }
 }
@@ -150,23 +175,78 @@ pub fn adsr(a: f32, d: f32, s: f32, r: f32, x: f32) -> f32 {
     let (wa, wd, wr) = (a * ADSR[0], d * ADSR[1], r * ADSR[3]);
     let bend = |t: f32| (-4.0 * t).exp();
     let level = if x < wa {
-        1.0 - bend(x / wa * 0.6) + x / wa * bend(0.6)
+        // The curves of the parts are those of `Env`.
+        1.3 * (1.0 - (-1.466 * x / wa).exp())
     } else if x < wa + wd {
         s + (1.0 - s) * bend((x - wa) / wd)
     } else if x < wa + wd + ADSR[2] {
         s
     } else if x < wa + wd + ADSR[2] + wr {
-        s * bend((x - wa - wd - ADSR[2]) / wr)
+        s * (-5.0 * (x - wa - wd - ADSR[2]) / wr).exp()
     } else {
         0.0
     };
     level * 0.94
 }
 
-/// Declares the graph of an envelope for a group with the usual four parameters.
+/// The position in the drawing of [`adsr`] for the course of an envelope, as given by
+/// [`Env::at`](crate::dsp::Env::at).
+pub fn adsr_pos(a: f32, d: f32, r: f32, at: f32) -> f32 {
+    let (wa, wd, wr) = (a * ADSR[0], d * ADSR[1], r * ADSR[3]);
+    if at < 1.0 {
+        at * wa
+    } else if at < 3.0 {
+        wa + (at - 1.0).min(1.0) * wd
+    } else {
+        wa + wd + ADSR[2] + (at - 3.0) * wr
+    }
+}
+
+/// The number of cycles in the graph of an LFO: more for a higher rate, but not to scale, so that
+/// at least one is always shown.
+pub fn lfo_cycles(v: &View, rate: &str) -> f32 {
+    1.0 + 5.0 * v.norm(rate)
+}
+
+/// The first name of a list, if there is one. For [`lfo_graph`](crate::lfo_graph).
+pub const fn first(names: &[&'static str]) -> Option<&'static str> {
+    if names.is_empty() { None } else { Some(names[0]) }
+}
+
+/// A sine for [`lfo_graph`](crate::lfo_graph).
+pub fn sine(_: &View, t: f32) -> f32 {
+    wave(0, t)
+}
+
+/// Declares the graph of an LFO for a group. `$live` is the position of its phase in the report of
+/// the device, `$depth` the parameter for the height, and `$wave` gives the value from -1 to 1 for
+/// a time in cycles.
+#[macro_export]
+macro_rules! lfo_graph {
+    ($group:literal, $live:literal, $rate:literal, $height:expr, [$($depth:literal)?], $wave:expr) => {
+        $crate::graph::Graph::new(
+            $group,
+            |v, x| 0.5 + 0.45 * $height(v) * $wave(v, x * $crate::graph::lfo_cycles(v, $rate)),
+            &[
+                $crate::graph::Handle::new(Some($rate), $crate::graph::first(&[$($depth)?]), |v| {
+                    (0.25 / $crate::graph::lfo_cycles(v, $rate), 0.5 + 0.45 * $height(v) * $wave(v, 0.25))
+                })
+                .span(-0.2, 0.45),
+            ],
+        )
+        .now(|v, l, line| {
+            if let Some(x) = l.cycle($live, $crate::graph::lfo_cycles(v, $rate)) {
+                line(x);
+            }
+        })
+    };
+}
+
+/// Declares the graph of an envelope for a group with the usual four parameters. `$live` is the
+/// position of its course ([`Env::at`](crate::dsp::Env::at)) in the report of the device.
 #[macro_export]
 macro_rules! adsr_graph {
-    ($group:literal, $a:literal, $d:literal, $s:literal, $r:literal) => {
+    ($group:literal, $live:literal, $a:literal, $d:literal, $s:literal, $r:literal) => {
         $crate::graph::Graph::new(
             $group,
             |v, x| $crate::graph::adsr(v.norm($a), v.norm($d), v.norm($s), v.norm($r), x),
@@ -185,6 +265,11 @@ macro_rules! adsr_graph {
                 .span($crate::graph::ADSR[3], 1.0),
             ],
         )
+        .now(|v, l, line| {
+            if let Some(at) = l.get($live) {
+                line($crate::graph::adsr_pos(v.norm($a), v.norm($d), v.norm($r), at));
+            }
+        })
     };
 }
 
@@ -249,6 +334,16 @@ pub fn check(name: &str, params: &'static [ParamDef], graphs: &[Graph], group_na
                 let v: Vec<f32> = defs.iter().map(|d| d.denorm(norm())).collect();
                 let v = View { defs, v: &v, whole: g.group.is_empty() };
                 assert!((0..=100).all(|x| (g.curve)(&v, x as f32 / 100.0).is_finite()), "{name}: {}", g.group);
+                for value in [0.0, 0.3, 1.0, 3.7, 900.0] {
+                    let mut live = Live::default();
+                    live.set([value; crate::live::LIVE]);
+                    let fine = |x: f32| assert!(!x.is_nan(), "{name}: {}", g.group);
+                    g.now.inspect(|now| now(&v, &live, &mut |x| fine(x)));
+                    if let Some(a) = g.act {
+                        (a.span)(&v, &live).inspect(|s| fine(s.0 + s.1));
+                        fine((a.rest)(&v, 0.5));
+                    }
+                }
                 for h in g.handles {
                     let (x, y) = (h.at)(&v);
                     assert!(x.is_finite() && y.is_finite() && h.span.0 != 0.0 && h.span.1 != 0.0, "{name}: {}", g.group);
@@ -262,6 +357,47 @@ pub fn check(name: &str, params: &'static [ParamDef], graphs: &[Graph], group_na
                 test(&mut || n);
             }
             (0..40).for_each(|_| test(&mut || rng.uni()));
+        }
+    }
+}
+
+/// Every graph with a line shows it at some time during a note, in at least one preset.
+#[test]
+fn lines_are_shown() {
+    use crate::synth::{Kind, MAX_BLOCK};
+    for kind in Kind::ALL {
+        let info = kind.info();
+        let mut seen: Vec<bool> = info.graphs.iter().map(|g| g.now.is_none()).collect();
+        let pitches: Vec<u8> = if info.pads.is_empty() { vec![info.home] } else { info.pads.iter().map(|p| p.pitch).collect() };
+        for i in 0..info.presets.len() {
+            let values = crate::params::with_changes(info.params, info.presets[i].1);
+            for (pad, pitch) in pitches.iter().enumerate() {
+                let mut s = (info.make)(48000.0);
+                s.set_params(&values, true);
+                s.note_on(*pitch, 0.8);
+                let mut live = Live::default();
+                live.pad = pad;
+                for _ in 0..12 {
+                    s.render(&mut [0.0; MAX_BLOCK], &mut [0.0; MAX_BLOCK]);
+                    let mut out = [f32::NAN; crate::live::LIVE];
+                    s.live(&mut out);
+                    assert!(out.iter().all(|v| !v.is_infinite()), "{}", info.name);
+                    live.set(out);
+                }
+                for (g, seen) in info.graphs.iter().zip(&mut seen) {
+                    let from = if g.group.is_empty() { 0 } else {
+                        info.params.iter().position(|p| info.group_name(p.group) == g.group).unwrap()
+                    };
+                    let to = if g.group.is_empty() { info.params.len() } else {
+                        from + info.params[from..].iter().take_while(|p| p.group == info.params[from].group).count()
+                    };
+                    let v = View { defs: &info.params[from..to], v: &values[from..to], whole: g.group.is_empty() };
+                    g.now.inspect(|now| now(&v, &live, &mut |x| *seen |= (0.0..=1.0).contains(&x)));
+                }
+            }
+        }
+        for (g, seen) in info.graphs.iter().zip(&seen) {
+            assert!(seen, "{}: {}", info.name, g.group);
         }
     }
 }

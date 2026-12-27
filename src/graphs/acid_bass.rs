@@ -2,7 +2,7 @@
 //! the Acid Bass Line.
 
 use crate::dsp::{osc, sin1, wrap};
-use crate::graph::{ADSR, Graph, Handle, Look, View, adsr, gain_pos, hz_at, hz_pos};
+use crate::graph::{ADSR, Graph, Handle, Look, View, adsr, adsr_pos, gain_pos, hz_at, hz_pos};
 use std::f32::consts::PI;
 
 /// The time axis of the filter sweep, from 2 ms; its length is ln(2000).
@@ -22,7 +22,8 @@ pub const GRAPHS: &[Graph] = &[
         Handle::new(Some("Cutoff"), Some("Reso"), |v| (hz_pos(v.get("Cutoff")), 0.25 + 0.65 * v.get("Reso")))
             .span(0.767, 0.65),
     ])
-    .look(Look::Area),
+    .look(Look::Area)
+    .now(|_, l, line| l.get(2).into_iter().for_each(|hz| line(hz_pos(hz)))),
     Graph::new("Filter", sweep, &[
         Handle::new(None, Some("Env"), |v| (0.0, sweep_at(v, 0.0))).span(1.0, 0.5017),
         Handle::new(Some("Decay"), None, |v| {
@@ -32,7 +33,14 @@ pub const GRAPHS: &[Graph] = &[
         })
         // The decay range of 0.03 to 2.5 s is a factor of 83.
         .span(4.42 / TLEN, 1.0),
-    ]),
+    ])
+    .now(|v, l, line| {
+        if let Some(level) = l.get(1) {
+            // The time after which the envelope has fallen to this level.
+            let t = -0.25 * v.get("Decay") * level.clamp(1e-6, 1.0).ln();
+            line(((t.max(T0) / T0).ln() / TLEN).min(1.0));
+        }
+    }),
     Graph::new("Amp", amp, &[
         Handle::new(Some("Decay"), Some("Sustain"), |v| (v.norm("Decay") * ADSR[1], v.norm("Sustain") * 0.94))
             .span(ADSR[1], 0.94),
@@ -40,7 +48,12 @@ pub const GRAPHS: &[Graph] = &[
             (v.norm("Decay") * ADSR[1] + ADSR[2] + v.norm("Release") * ADSR[3], 0.0)
         })
         .span(ADSR[3], 1.0),
-    ]),
+    ])
+    .now(|v, l, line| {
+        if let Some(at) = l.get(0) {
+            line(adsr_pos(0.0, v.norm("Decay"), v.norm("Release"), at));
+        }
+    }),
 ];
 
 /// Two cycles of the oscillator with the sub oscillator, which runs one octave lower, before

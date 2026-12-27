@@ -12,7 +12,7 @@ impl From<Rgb> for Color {
     }
 }
 
-const fn hex(v: u32) -> Rgb {
+pub const fn hex(v: u32) -> Rgb {
     Rgb((v >> 16) as u8, (v >> 8) as u8, v as u8)
 }
 

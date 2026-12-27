@@ -13,7 +13,8 @@ pub const GRAPHS: &[Graph] = &[
             (0.25 / (v.get("chorus.rate") * AXIS), 0.5 + 0.45 * v.get("chorus.depth"))
         })
         .span(-0.5, 0.45),
-    ]),
+    ])
+    .now(|v, l, line| l.cycle(0, v.get("chorus.rate") * AXIS).into_iter().for_each(line)),
     Graph::new("Chorus", copies, &[
         // The middle copy. The delay is exponential in 1 to 30 ms; the span is the slope at 9 ms.
         Handle::new(Some("Delay"), None, |v| (1.31 * v.get("Delay") / DELAYS, 0.95)).span(0.5, 1.0),

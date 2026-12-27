@@ -15,6 +15,7 @@
 
 use super::{Info, Mode, Poly, Synth, Voice};
 use crate::dsp::{Env, EnvRates, osc, pitch_hz, sin1, tanh, wrap};
+use crate::live::Report;
 use crate::params::{Curve::*, Defs, Smooth, Unit, choice, p, pct, secs};
 
 /// Frames between updates of the filter, the envelopes and the smoothed parameters.
@@ -62,7 +63,6 @@ const PARAMS: Defs = &[
 
 pub static INFO: Info = Info {
     name: "Acid Bass Line",
-    about: "mono ladder filter bass with accent",
     params: PARAMS,
     presets: &[
         ("Squelch", &[]),
@@ -154,6 +154,8 @@ struct V {
     sub: f32,
     fl: Ladder,
     k: LadderK,
+    /// The present cutoff.
+    hz: f32,
     dt: f32,
     fresh: bool,
 }
@@ -208,6 +210,7 @@ impl Acid {
             sub: 0.0,
             fl: Ladder::default(),
             k: LadderK::new(500.0, 0.0, 1.0, sr),
+            hz: 0.0,
             dt: 0.0,
             fresh: true,
         });
@@ -257,6 +260,16 @@ impl Synth for Acid {
         }
         r.copy_from_slice(l);
     }
+
+    // The amplitude envelope, the level of the filter envelope after its attack, and the cutoff in Hz.
+    fn live(&self, out: &mut Report) {
+        if let Some(vo) = self.poly.latest() {
+            (out[0], out[2]) = (vo.amp.at(self.par.now[A_SUSTAIN]), vo.hz);
+            if vo.filt.at(0.0) >= 1.0 {
+                out[1] = vo.filt.level;
+            }
+        }
+    }
 }
 
 impl Acid {
@@ -277,6 +290,7 @@ impl Acid {
             self.env_a = EnvRates::new(0.002, v[A_DECAY] * (1.0 - 0.4 * a), v[A_SUSTAIN], v[A_RELEASE], sr);
             let octs = vo.filt.level * v[ENV] * (5.0 + 2.0 * a) + v[TRACK] * (vo.pitch - 36.0) / 12.0 + 0.5 * a;
             let hz = (v[CUTOFF] * octs.exp2()).clamp(20.0, 16000.0);
+            vo.hz = hz;
             vo.k = LadderK::new(hz, (v[RESO] + 0.12 * a).min(1.0) * 4.0, 1.0 + v[DRIVE] * 5.0, sr);
             let semis = vo.pitch + v[OCTAVE] * 12.0 + v[FINE] * 0.01;
             vo.dt = (pitch_hz(semis) / sr).min(0.45);

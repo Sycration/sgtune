@@ -2,6 +2,7 @@
 
 use super::{Info, Poly, Synth, Voice};
 use crate::dsp::{Env, EnvRates, pitch_hz, sin1};
+use crate::live::Report;
 use crate::params::{Curve::*, Defs, ParamDef, Smooth, Unit, choice, p, pct, secs};
 
 const RATIOS: &[&str] = &["1/2", "1", "2", "3", "4", "5", "6", "7", "8", "9", "11", "14"];
@@ -51,7 +52,6 @@ const PARAMS: Defs = &[
 
 pub static INFO: Info = Info {
     name: "4-Op FM",
-    about: "electric pianos, bells, metal",
     params: PARAMS,
     presets: &[
         ("Tine Piano", &[("trem.depth", 0.25)]),
@@ -225,6 +225,17 @@ impl Synth for Fm4 {
             self.tick = (self.tick + n) % CTRL;
             self.voices(&mut l[at..at + n], &mut r[at..at + n]);
             at += n;
+        }
+    }
+
+    // The output envelope, those of the operators, and the phase of the tremolo.
+    fn live(&self, out: &mut Report) {
+        out[5] = self.lfo;
+        if let Some(vo) = self.poly.latest() {
+            out[0] = vo.gate.at(1.0);
+            for (o, e) in out[1..5].iter_mut().zip(&vo.ops) {
+                *o = e.at(self.par.now[17]);
+            }
         }
     }
 }

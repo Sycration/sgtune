@@ -23,7 +23,8 @@ const PARAMS: Defs = &[
 
 pub static INFO: FxInfo = FxInfo {
     name: "Stereo Width Shaper",
-    about: "width and mono bass",
+    keyed: false,
+    reductions: 0,
     params: PARAMS,
     presets: &[
         (
@@ -152,7 +153,7 @@ mod tests {
         let mut e = build();
         let x: Vec<f32> = (0..4800).map(|i| ((i * 37 % 101) as f32 / 50.0 - 1.0) * 0.3).collect();
         let (mut l, mut r) = (x.clone(), x.clone());
-        e.process(&mut l, &mut r, &Ctx { bpm: 120.0 });
+        e.process(&mut l, &mut r, &Ctx::new(120.0));
         let side: f32 = l.iter().zip(&r).map(|(a, b)| (a - b).abs()).sum();
         assert!(side > 1.0, "no widening");
         assert!(l.iter().zip(&r).zip(&x).all(|((a, b), x)| (a + b - 2.0 * x).abs() < 1e-4));

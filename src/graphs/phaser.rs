@@ -18,7 +18,8 @@ pub const GRAPHS: &[Graph] = &[
         Handle::new(Some("phaser.center"), Some("phaser.feedback"), |v| (peak(v), response(v, peak(v))))
             .span(0.566, 0.45),
     ])
-    .look(Look::Area),
+    .look(Look::Area)
+    .now(|_, l, line| l.get(1).into_iter().for_each(|hz| line(hz_pos(hz)))),
     Graph::new("", sweep, &[
         // The first maximum. The span of the rate is the slope at 0.5 Hz, and the position is
         // the reciprocal of the rate. The depth is 2.5 octaves of the axis ln(1000) at most.
@@ -27,7 +28,8 @@ pub const GRAPHS: &[Graph] = &[
         })
         .span(-0.75, 0.2509 * 2.5),
         Handle::new(None, Some("phaser.center"), |v| (0.5 / (rate(v) * AXIS), hz_pos(v.get("phaser.center")))).span(1.0, 0.566),
-    ]),
+    ])
+    .now(|v, l, line| l.cycle(0, rate(v) * AXIS).into_iter().for_each(line)),
 ];
 
 /// The frequency, in Hz, at which one stage turns the phase by `angle` for a corner at `center`.

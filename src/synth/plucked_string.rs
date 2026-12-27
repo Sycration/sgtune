@@ -23,7 +23,6 @@ const PARAMS: Defs = &[
 
 pub static INFO: Info = Info {
     name: "KS Plucked String",
-    about: "guitars, harps, wires",
     params: PARAMS,
     presets: &[
         ("Nylon", &[]),

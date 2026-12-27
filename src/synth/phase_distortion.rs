@@ -23,6 +23,7 @@
 
 use super::{Info, Mode, Poly, Synth, Voice};
 use crate::dsp::{Env, EnvRates, OnePole, blep, pitch_hz, sin1, wrap};
+use crate::live::Report;
 use crate::params::{Curve::*, Defs, Smooth, Unit, choice, p, pct, secs};
 
 /// Frames between updates of modulation, envelope rates and smoothed parameters.
@@ -83,7 +84,6 @@ const LEVEL: usize = 26;
 
 pub static INFO: Info = Info {
     name: "Phase Distortion Synth",
-    about: "bent-phase cosine lines",
     params: PARAMS,
     presets: &[
         ("Saw Brass", &[("dcw.amount", 0.2), ("dcw.env", 0.55), ("dcw_env.decay", 0.35), ("amp_env.attack", 0.02)]),
@@ -292,6 +292,15 @@ impl Synth for PhaseDistortion {
             self.tick = (self.tick + n) % CTRL;
             self.voices(&mut l[at..at + n], &mut r[at..at + n], ctl);
             at += n;
+        }
+    }
+
+    // The amplitude envelope, that of the distortion, and the phase of the LFO.
+    fn live(&self, out: &mut Report) {
+        out[2] = self.lfo;
+        if let Some(vo) = self.poly.latest() {
+            let v = &self.par.now;
+            (out[0], out[1]) = (vo.amp.at(v[AENV + 2]), vo.dcw.at(v[DENV + 2]));
         }
     }
 }

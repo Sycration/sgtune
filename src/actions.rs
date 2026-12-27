@@ -7,6 +7,7 @@ pub enum Pane {
     Roll,
     Sound,
     Mix,
+    Route,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -16,7 +17,7 @@ pub enum Act {
     // Song
     Undo, Redo, Save, SaveAs, Open, New, Demo, Recover, Export, Scale, Root, Meter, Swing, Vibe,
     // View
-    Palette, Help, Quit, Goto(Pane), NextPane, Zoom, Theme, ZoomIn, ZoomOut, Fit, Keys,
+    Palette, Help, Quit, Goto(Pane), NextPane, Zoom, Theme, ZoomIn, ZoomOut, Fit, Keys, Dance,
     // Tracks
     PrevTrack, NextTrack, Mute, Solo, AddTrack, DelTrack, DupTrack, Rename, Color, TrackUp, TrackDown,
     Instrument, Presets, Ideas, Again, Menu,
@@ -27,11 +28,14 @@ pub enum Act {
     // Arrangement
     Split,
     // Piano roll
-    Softer, Louder, GridUp, GridDown, Stamp, Fold, Half, Ghosts, Quantize, Range, All,
+    Softer, Louder, GridUp, GridDown, Draw, Stamp, Fold, Half, Ghosts, Quantize, Range, All,
     PatShorter, PatLonger, PatDouble,
     // Sound and mixer
     Less, More, MuchLess, MuchMore, Reset, PrevPreset, NextPreset, Mutate,
     PrevPad, NextPad, PadSound, PrevDevice, NextDevice, AddFx, DelFx, FxEarlier, FxLater, Bypass,
+    AddMidi, Realize,
+    // Routing
+    AddBus, Output, KeyInput,
 }
 
 pub struct Bind {
@@ -58,6 +62,7 @@ const S: Option<Pane> = Some(Pane::Song);
 const R: Option<Pane> = Some(Pane::Roll);
 const D: Option<Pane> = Some(Pane::Sound);
 const M: Option<Pane> = Some(Pane::Mix);
+const P: Option<Pane> = Some(Pane::Route);
 
 pub const BINDS: &[Bind] = &[
     b("Transport", None, Play, "Play / stop", &["space"]),
@@ -78,6 +83,7 @@ pub const BINDS: &[Bind] = &[
     b("General", None, Goto(Pane::Roll), "Piano roll", &["2", "f2"]),
     b("General", None, Goto(Pane::Sound), "Sound", &["3", "f3"]),
     b("General", None, Goto(Pane::Mix), "Mixer", &["4", "f4"]),
+    b("General", None, Goto(Pane::Route), "Routing", &["5", "f5"]),
     b("General", None, Zoom, "Maximize pane", &["z"]),
     b("General", None, Keys, "Play notes on the keyboard", &["k", "`"]),
     b("General", None, Undo, "Undo", &["u", "ctrl+z"]),
@@ -90,7 +96,8 @@ pub const BINDS: &[Bind] = &[
     b("General", None, Recover, "Recover unsaved song", &[]),
     b("General", None, Export, "Export WAV", &["ctrl+e"]),
     b("General", None, Theme, "Theme", &[]),
-    b("General", None, Quit, "Quit", &["ctrl+q", "ctrl+c"]),
+    b("General", None, Dance, "SG Dance", &["ctrl+g"]),
+    b("General", None, Quit, "Quit", &["ctrl+q"]),
 
     b("Harmony", None, Root, "Key", &["K"]),
     b("Harmony", None, Scale, "Scale", &["S"]),
@@ -111,6 +118,9 @@ pub const BINDS: &[Bind] = &[
     b("Track", None, Color, "Change colour", &["C"]),
     b("Track", None, Instrument, "Change instrument or effect", &["I"]),
     b("Track", None, Presets, "Choose preset", &["i"]),
+    b("Track", None, Realize, "Realize MIDI effects into the clips", &["R"]),
+    b("Track", None, Output, "Set output", &["O"]),
+    b("Track", None, AddBus, "Add bus", &["N"]),
     b("Track", None, Menu, "Track or device menu", &["\\"]),
 
     b("Song", S, Enter, "Edit clip, or make one", &["enter"]),
@@ -130,9 +140,10 @@ pub const BINDS: &[Bind] = &[
     b("Song", S, Longer, "Extend clip; the pattern repeats", &["."]),
     b("Song", S, Split, "Split clip at cursor", &["/"]),
     b("Song", S, Duplicate, "Duplicate clip", &["d"]),
-    b("Song", S, Copy, "Copy clip", &["y"]),
-    b("Song", S, Paste, "Paste clip", &["p"]),
-    b("Song", S, Delete, "Delete clip", &["x", "delete", "backspace"]),
+    b("Song", S, Copy, "Copy clip", &["ctrl+c"]),
+    b("Song", S, Cut, "Cut clip", &["ctrl+x", "x"]),
+    b("Song", S, Paste, "Paste clip", &["ctrl+v"]),
+    b("Song", S, Delete, "Delete clip", &["delete", "backspace"]),
     b("Song", S, Ideas, "Fill with an idea", &["g"]),
     b("Song", S, Again, "Another take on the last idea", &["G"]),
     b("Song", S, ZoomIn, "Zoom in", &["=", "+"]),
@@ -160,6 +171,7 @@ pub const BINDS: &[Bind] = &[
     b("Piano roll", R, Louder, "Louder", &[">"]),
     b("Piano roll", R, GridDown, "Finer grid", &["]"]),
     b("Piano roll", R, GridUp, "Coarser grid", &["["]),
+    b("Piano roll", R, Draw, "Draw notes with the mouse", &["B"]),
     b("Piano roll", R, Stamp, "Chord stamp", &["c"]),
     b("Piano roll", R, Fold, "Fold to scale", &["f"]),
     b("Piano roll", R, Half, "Half-height rows", &["h"]),
@@ -168,9 +180,9 @@ pub const BINDS: &[Bind] = &[
     b("Piano roll", R, All, "Select all", &["ctrl+a"]),
     b("Piano roll", R, Quantize, "Quantize", &["q"]),
     b("Piano roll", R, Duplicate, "Duplicate notes", &["d"]),
-    b("Piano roll", R, Copy, "Copy notes", &["y"]),
-    b("Piano roll", R, Cut, "Cut notes", &["x"]),
-    b("Piano roll", R, Paste, "Paste notes", &["p"]),
+    b("Piano roll", R, Copy, "Copy notes", &["ctrl+c"]),
+    b("Piano roll", R, Cut, "Cut notes", &["ctrl+x", "x"]),
+    b("Piano roll", R, Paste, "Paste notes", &["ctrl+v"]),
     b("Piano roll", R, Delete, "Delete notes", &["delete", "backspace"]),
     b("Piano roll", R, Back, "Clear selection", &["esc"]),
     b("Piano roll", R, PatShorter, "Pattern shorter by a bar", &["{"]),
@@ -195,9 +207,11 @@ pub const BINDS: &[Bind] = &[
     b("Sound", D, PrevDevice, "Previous device", &[","]),
     b("Sound", D, NextDevice, "Next device", &["."]),
     b("Sound", D, AddFx, "Add effect", &["a"]),
+    b("Sound", D, AddMidi, "Add MIDI effect", &["n"]),
     b("Sound", D, DelFx, "Remove effect", &["x", "delete"]),
     b("Sound", D, FxEarlier, "Move effect earlier", &["alt+left"]),
     b("Sound", D, FxLater, "Move effect later", &["alt+right"]),
+    b("Sound", D, KeyInput, "Set key input (sidechain)", &["c"]),
     b("Sound", D, Bypass, "Effect on / off", &["B"]),
     b("Sound", D, PrevPreset, "Previous preset", &["["]),
     b("Sound", D, NextPreset, "Next preset", &["]"]),
@@ -205,8 +219,8 @@ pub const BINDS: &[Bind] = &[
     b("Sound", D, PrevPad, "Previous pad", &["{"]),
     b("Sound", D, NextPad, "Next pad", &["}"]),
     b("Sound", D, PadSound, "Choose a sound for the pad", &["P"]),
-    b("Sound", D, Copy, "Copy pad", &["y"]),
-    b("Sound", D, Paste, "Paste pad", &["p"]),
+    b("Sound", D, Copy, "Copy pad", &["ctrl+c"]),
+    b("Sound", D, Paste, "Paste pad", &["ctrl+v"]),
 
     b("Mixer", M, Left, "Previous channel", &["left"]),
     b("Mixer", M, Right, "Next channel", &["right"]),
@@ -218,6 +232,17 @@ pub const BINDS: &[Bind] = &[
     b("Mixer", M, MuchMore, "Increase a lot", &["+"]),
     b("Mixer", M, Enter, "Type a value", &["enter"]),
     b("Mixer", M, Reset, "Reset", &["backspace", "delete"]),
+
+    b("Routing", P, Up, "Source above", &["up"]),
+    b("Routing", P, Down, "Source below", &["down"]),
+    b("Routing", P, Left, "Destination to the left", &["left"]),
+    b("Routing", P, Right, "Destination to the right", &["right"]),
+    b("Routing", P, Enter, "Output or key input on / off", &["enter"]),
+    b("Routing", P, Less, "Lower the send", &["-"]),
+    b("Routing", P, More, "Raise the send", &["="]),
+    b("Routing", P, MuchLess, "Lower the send a lot", &["_"]),
+    b("Routing", P, MuchMore, "Raise the send a lot", &["+"]),
+    b("Routing", P, Reset, "Disconnect", &["backspace", "delete"]),
 ];
 
 pub fn lookup(key: &str, pane: Pane) -> Option<Act> {
@@ -232,7 +257,7 @@ mod tests {
 
     #[test]
     fn keys_are_unique_in_each_pane() {
-        for pane in [S, R, D, M] {
+        for pane in [S, R, D, M, P] {
             let mut seen = HashSet::new();
             for b in BINDS.iter().filter(|b| b.pane == pane || b.pane.is_none()) {
                 for k in b.keys {

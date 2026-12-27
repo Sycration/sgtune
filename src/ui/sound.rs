@@ -1,12 +1,14 @@
 //! The sound pane: the device chain of a track or of the master, graphs of the selected device,
 //! drum pads, and parameter cards.
 
-use super::{Dots, Rgb, Ui, header, rect, slider};
+use super::{Dots, Rgb, Ui, balls, header, meters, rect, scope, slider, spectrum as analyzer};
 use crate::actions::{Act, Pane};
-use crate::app::{App, Device, HandleAt, Hit};
+use crate::app::{App, Device, HandleAt, Hit, Chain};
 use crate::dsp::{pitch_hz, sin1, spectrum};
-use crate::fx::{Ctx, Slot};
+use crate::fx::{Ctx, FxKind, Slot};
 use crate::graph::{Look, View};
+use crate::midi::{self, MidiKind};
+use crate::music::{Note, PPQ};
 use crate::params::Defs;
 use crate::synth::{Kind, MAX_BLOCK, Patch, render_note};
 use ratatui::layout::Rect;
@@ -65,7 +67,7 @@ fn fx_graphs(slot: &Slot, bpm: f32) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
         let mut l: Vec<f32> = (0..n).map(f).collect();
         let mut r = l.clone();
         let mut e = slot.build(SR);
-        let ctx = Ctx { bpm };
+        let ctx = Ctx::new(bpm);
         l.chunks_mut(MAX_BLOCK).zip(r.chunks_mut(MAX_BLOCK)).for_each(|(l, r)| e.process(l, r, &ctx));
         mono(&l, &r)
     };
@@ -84,12 +86,14 @@ fn with_graphs(app: &App, d: Device, f: impl FnOnce(&Graphs)) {
     let (pitch, bpm) = match d {
         Device::Synth(t) if app.song.tracks[t].patch.kind.is_drums() => (app.roll.pitch, 0.0),
         Device::Synth(t) => (app.song.tracks[t].patch.kind.info().home, 0.0),
-        Device::Fx(..) => (0, app.song.bpm),
+        Device::Midi(..) | Device::Fx(..) => (0, app.song.bpm),
     };
     let key = (name, values.clone(), pitch, bpm);
     GRAPHS.with_borrow_mut(|g| {
         if g.as_ref().is_none_or(|g| g.key != key) {
             let (wave, audio, spectrum) = match d {
+                // The notes are shown instead, see `notes`.
+                Device::Midi(..) => return,
                 Device::Synth(t) => synth_graphs(&app.song.tracks[t].patch, pitch),
                 Device::Fx(c, k) => fx_graphs(&app.chain(c)[k], bpm),
             };
@@ -102,13 +106,26 @@ fn with_graphs(app: &App, d: Device, f: impl FnOnce(&Graphs)) {
 pub fn draw(app: &mut App, ui: &mut Ui, r: Rect) {
     let t = ui.t;
     header(ui, r, app.focus == Pane::Sound);
-    let color = match app.tr() {
-        Some(track) if !app.on_master => t.tracks[track.color as usize],
-        _ => t.accent,
+    let here = app.here();
+    let color = match here {
+        Chain::Track(_) if app.tr().is_none() => t.accent,
+        _ => app.label(here).1.map_or(t.accent, |c| t.tracks[c as usize]),
     };
     chain(app, ui, r, color);
     let Some(device) = app.current() else { return };
     let mut y = r.y + 1;
+    match device {
+        Device::Synth(t) => {
+            let track = &app.song.tracks[t];
+            app.watch = track.id;
+            app.live.pad = track.patch.kind.info().pads.iter().position(|p| p.pitch == app.roll.pitch).unwrap_or(0);
+        }
+        Device::Fx(c, k) => {
+            let slot = &app.chain(c)[k];
+            (app.watch, app.live.keyed) = (slot.id, !slot.keys.is_empty());
+        }
+        Device::Midi(..) => {}
+    }
 
     app.align_param();
     let paged = app.pad_page().is_some();
@@ -139,7 +156,7 @@ pub fn draw(app: &mut App, ui: &mut Ui, r: Rect) {
 
     let pads = match device {
         Device::Synth(t) => app.song.tracks[t].patch.kind.info().pads,
-        Device::Fx(..) => &[],
+        Device::Midi(..) | Device::Fx(..) => &[],
     };
     if !pads.is_empty() {
         let w = (r.width / pads.len() as u16).clamp(5, 12);
@@ -163,22 +180,117 @@ pub fn draw(app: &mut App, ui: &mut Ui, r: Rect) {
 
     let list = app.shown_params();
     let space = r.bottom().saturating_sub(y);
+    if let Device::Fx(c, k) = device
+        && let FxKind::Scope | FxKind::Spectrum = app.chain(c)[k].kind
+    {
+        // One row is for the names of the groups and four are for their parameters.
+        let h = space.saturating_sub(6).max(space / 2);
+        let slot = app.chain(c)[k].clone();
+        if h >= 3 && r.width > 12 {
+            let draw = if slot.kind == FxKind::Scope { scope::draw } else { analyzer::draw };
+            draw(app, ui, rect(r.x + 1, y, r.width - 2, h), color, slot.id, &slot.values);
+            y += h + 1;
+        }
+        return cards(app, ui, rect(r.x, y, r.width, r.bottom().saturating_sub(y)), color, device, &list);
+    }
+    if let Device::Midi(track, k) = device
+        && app.song.tracks[track].midi[k].kind == MidiKind::BouncingBalls
+    {
+        // One row is for the names of the groups and four are for their parameters.
+        let h = space.saturating_sub(6).max(space / 2);
+        if h >= 3 && r.width > 12 {
+            balls::draw(app, ui, rect(r.x + 1, y, r.width - 2, h), color, track, k);
+            y += h + 1;
+        }
+        return cards(app, ui, rect(r.x, y, r.width, r.bottom().saturating_sub(y)), color, device, &list);
+    }
     let wide = app.device_graphs(device).iter().filter(|g| g.group.is_empty()).count() as u16;
+    let mut r = r;
+    if let Device::Fx(c, k) = device
+        && let n @ 1.. = app.chain(c)[k].kind.info().reductions
+        && space >= 7
+    {
+        // The meters must not take the place of a slider or of the curve.
+        let shown = |w: u16| {
+            let fits = flow(app.device_info(device).0, &list, space, &|_| 0).last().is_some_and(|c| c.0 < (w / 27) as usize);
+            fits && (wide == 0) | (top_height(app, device, &list, w, space, true) > 0 || top_height(app, device, &list, r.width, space, true) == 0)
+        };
+        let small = [false, true].into_iter().find(|s| r.width > meters::width(n, *s) + 2 && shown(r.width - meters::width(n, *s) - 2));
+        if let Some(small) = small {
+            let w = meters::width(n, small);
+            let a = rect(r.right() - w - 1, y, w, space);
+            meters::draw(ui, a, color, &app.live, n, small);
+            app.hits.push((a, Hit::Meters));
+            r.width -= w + 2;
+        }
+    }
     let top = if paged { 0 } else { top_height(app, device, &list, r.width, space, wide > 0) };
     if top > 0 {
         // The graphs of the whole device, followed by pictures of the sound as far as they fit.
         // A graph is twice as wide as a picture.
-        let pictures = if wide == 0 { 3 } else { (r.width / 24).saturating_sub(wide * 2).min(3) };
+        let dynamics = matches!(device, Device::Fx(c, k) if app.chain(c)[k].kind.info().reductions > 0);
+        let pictures = if dynamics {
+            // There is one wide graph instead.
+            if r.width >= 40 { wide * 2 } else { 0 }
+        } else if wide == 0 { 3 } else { (r.width / 24).saturating_sub(wide * 2).min(3) };
         let units = wide * 2 + pictures;
         let edge = |i: u16| r.x + 1 + (i as u32 * (r.width - 1) as u32 / units as u32) as u16;
         let area = |i: u16, n: u16| rect(edge(i), y, edge(i + n) - edge(i) - 1, top);
         if wide > 0 {
             shapes(app, ui, area(0, wide * 2), color, device, "", &list);
         }
-        with_graphs(app, device, |g| (0..pictures).for_each(|i| picture(ui, g, area(wide * 2 + i, 1), color, i)));
+        if let (Device::Midi(t, k), 1..) = (device, pictures) {
+            notes(app, ui, area(wide * 2, pictures), color, t, k);
+        }
+        if !dynamics {
+            with_graphs(app, device, |g| (0..pictures).for_each(|i| picture(ui, g, area(wide * 2 + i, 1), color, i)));
+        } else if pictures > 0 {
+            meters::history(ui, area(wide * 2, pictures), color, &app.live);
+        }
         y += top + 1;
     }
     cards(app, ui, rect(r.x, y, r.width, r.bottom().saturating_sub(y)), color, device, &list);
+}
+
+/// The first bars of the current clip, or a chord if it is empty, before and after a MIDI effect.
+fn notes(app: &App, ui: &mut Ui, a: Rect, color: Rgb, track: usize, k: usize) {
+    let t = ui.t;
+    ui.fill(a, t.panel);
+    let ctx = midi::Ctx::of(&app.song, &app.song.tracks[track]);
+    let clip = app.clip().filter(|c| c.notes.iter().any(|n| n.start < c.len));
+    let len = clip.map_or(app.song.bar(), |c| c.len.min(app.song.bar() * 2));
+    let start = clip.map_or(0, |c| c.start);
+    let input: Vec<Note> = match clip {
+        Some(c) => {
+            let own = c.notes.iter().filter(|n| n.start < len);
+            own.map(|n| Note { start: start + n.start, len: n.len.min(len - n.start), ..n.clone() }).collect()
+        }
+        None => {
+            let root = ctx.key.degree(60, 0).unwrap_or(60);
+            [0, 2, 4].iter().filter_map(|d| ctx.key.degree(root, *d)).map(|p| Note::new(0, PPQ * 2, p, 100)).collect()
+        }
+    };
+    let slots = &app.song.tracks[track].midi;
+    let mut before = midi::run(&slots[..k], input, &ctx);
+    midi::tidy(&mut before);
+    let after = slots[k].apply(&before, &ctx);
+    let seen = || before.iter().chain(&after).filter(|n| n.start < start + len);
+    let (Some(low), Some(high)) = (seen().map(|n| n.pitch).min(), seen().map(|n| n.pitch).max()) else { return };
+    for (list, c) in [(&before, t.dim.mix(t.panel, 0.4)), (&after, color)] {
+        let mut d = Dots::new(a);
+        let (w, h) = (d.w() as i64, d.h());
+        let rows = (high - low) as i32 + 1;
+        let thick = ((h - 2) / rows).clamp(1, 3);
+        for n in list.iter() {
+            let x = |t: i64| ((t - start) * w / len) as i32;
+            let y = 1 + (high as i32 - n.pitch as i32) * (h - 2 - thick) / (rows - 1).max(1);
+            // A gap of a dot is left between notes.
+            for x in x(n.start)..=(x(n.end()) - 2).max(x(n.start)) {
+                d.vline(x, y, y + thick - 1);
+            }
+        }
+        d.draw(ui, |_, _| c);
+    }
 }
 
 /// The height of the graphs above the sliders, such that all sliders can still be shown, and
@@ -213,7 +325,7 @@ fn drawn(app: &App, device: Device, group: &'static str) -> bool {
 fn group_name(app: &App, device: Device, group: &'static str) -> &'static str {
     match device {
         Device::Synth(t) => app.song.tracks[t].patch.kind.info().group_name(group),
-        Device::Fx(..) => group,
+        Device::Midi(..) | Device::Fx(..) => group,
     }
 }
 
@@ -293,6 +405,7 @@ fn shapes(app: &mut App, ui: &mut Ui, r: Rect, color: Rgb, device: Device, group
         match g.look {
             Look::Line => d.curve(&(0..n).map(|x| at(x) * 2.0 - 1.0).collect::<Vec<_>>()),
             Look::Area => (0..n).filter(|x| at(*x) > 0.0).for_each(|x| d.vline(x, dot(at(x)), h - 1)),
+            Look::Mirror => (0..n).filter(|x| at(*x) > 0.5).for_each(|x| d.vline(x, dot(at(x)), dot(1.0 - at(x)))),
             Look::Wave => (0..n).for_each(|x| d.vline(x, h / 2, dot(at(x)))),
             Look::Bars(_) => {}
         }
@@ -305,6 +418,31 @@ fn shapes(app: &mut App, ui: &mut Ui, r: Rect, color: Rgb, device: Device, group
                 let y = (g.curve)(&v, (i as f32 + 0.5) / n as f32).clamp(0.0, 1.0);
                 ui.column(rect(x, a.y, w, a.height), y, |_| color.mix(t.panel, 0.2), t.panel);
             }
+        }
+        // Where the curve is active, the part between it and the curve of an unchanged signal is
+        // filled.
+        if let Some(act) = g.act
+            && let Some((from, to)) = (act.span)(&v, &app.live)
+        {
+            let mut d = Dots::new(a);
+            for x in 0..n {
+                let part = x as f32 / (n - 1) as f32;
+                let (y, rest) = (at(x), (act.rest)(&v, part));
+                // A difference below the height of a dot is still shown by the colour.
+                if (from..=to).contains(&part) && (y - rest).abs() > 0.004 {
+                    d.vline(x, dot(y), dot(rest));
+                }
+            }
+            d.draw(ui, |_, _| t.warm);
+        }
+        if let Some(now) = g.now {
+            let mut d = Dots::new(a);
+            now(&v, &app.live, &mut |x| {
+                if x >= 0.0 {
+                    d.vline((x.min(1.0) * (n - 1) as f32).round() as i32, 0, h - 1);
+                }
+            });
+            d.draw(ui, |_, _| t.bright);
         }
         for h in g.handles {
             let (x, y) = (h.at)(&v);
@@ -330,12 +468,30 @@ fn chain(app: &mut App, ui: &mut Ui, r: Rect, color: Rgb) {
     let presets: Vec<&str> =
         devices.iter().map(|d| app.preset_of(*d).map_or("edited", |i| app.device_info(*d).1[i].0)).collect();
     // When the chain is too long, the first devices are left out until the selected one fits.
-    let width = |i: usize| names[i].len() + 5 + if i == app.device { presets[i].len().min(20) + 7 } else { 0 };
-    let fits = |first: &usize| (*first..=app.device).map(width).sum::<usize>() + 3 <= r.width as usize;
+    // The source of the key input, for effects that have one.
+    let key = |d: &Device| match d {
+        Device::Fx(c, k) => {
+            let s = &app.chain(*c)[*k];
+            s.kind.info().keyed.then(|| app.key_name(s))
+        }
+        _ => None,
+    };
+    // Without a connection, the button is only shown for the selected device.
+    let keys: Vec<Option<String>> =
+        devices.iter().enumerate().map(|(i, d)| key(d).filter(|k| i == app.device || !k.is_empty())).collect();
+    let extra = |i: usize| keys[i].as_ref().map_or(0, |k| k.chars().count() + 3);
+    let width = |i: usize| names[i].len() + 5 + extra(i) + if i == app.device { presets[i].len().min(20) + 7 } else { 0 };
+    let fits = |first: &usize| (*first..=app.device).map(width).sum::<usize>() + if *first == 0 { 8 } else { 3 } <= r.width as usize;
     let first = (0..app.device).find(fits).unwrap_or(app.device);
     let mut x = r.x + 1;
+    if first == 0 && app.on_track() {
+        ui.text(x, r.y, 1, "+", t.bright);
+        app.hits.push((rect(x - 1, r.y, 3, 1), Hit::Act(Act::AddMidi)));
+        ui.text(x + 2, r.y, 1, "→", t.dim);
+        x += 5;
+    }
     for (i, d) in devices.iter().enumerate().skip(first) {
-        let on = !matches!(d, Device::Fx(c, k) if !app.chain(*c)[*k].on);
+        let on = app.device_on(*d);
         let sel = i == app.device;
         let w = names[i].len() as u16;
         if sel {
@@ -352,11 +508,24 @@ fn chain(app: &mut App, ui: &mut Ui, r: Rect, color: Rgb) {
                 x = end + 1;
             }
         }
+        if let Some(k) = &keys[i] {
+            ui.text(x, r.y, 1, "◂", t.accent);
+            let end = ui.text(x + 2, r.y, 16, k, t.accent).max(x + 1);
+            app.hits.push((rect(x - 1, r.y, end - x + 2, 1), if sel { Hit::Act(Act::KeyInput) } else { Hit::Device(i) }));
+            x = end + 1;
+        }
         ui.text(x, r.y, 1, "→", t.dim);
         x += 3;
     }
     ui.text(x, r.y, 1, "+", t.bright);
     app.hits.push((rect(x - 1, r.y, 3, 1), Hit::Act(Act::AddFx)));
+    let here = app.here();
+    if app.route(here).is_some() {
+        let name = app.output_name(here).to_string();
+        ui.text(x + 3, r.y, 1, "▸", t.dim);
+        let end = ui.text(x + 5, r.y, 16, &name, t.text);
+        app.hits.push((rect(x + 2, r.y, end - x, 1), Hit::Output(here)));
+    }
 }
 
 /// A picture of the sound: 0 is the waveform, 1 the loudness, 2 the spectrum.

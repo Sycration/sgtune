@@ -104,6 +104,8 @@ enum Stage {
 pub struct Env {
     stage: Stage,
     pub level: f32,
+    /// The level at the start of the release.
+    from: f32,
 }
 
 #[derive(Clone, Copy)]
@@ -124,7 +126,7 @@ impl EnvRates {
 
 impl Default for Env {
     fn default() -> Self {
-        Self { stage: Stage::Idle, level: 0.0 }
+        Self { stage: Stage::Idle, level: 0.0, from: 0.0 }
     }
 }
 
@@ -133,8 +135,22 @@ impl Env {
         self.stage = Stage::Attack;
     }
     pub fn release(&mut self) {
-        if self.stage != Stage::Idle {
+        if !matches!(self.stage, Stage::Idle | Stage::Release) {
             self.stage = Stage::Release;
+            self.from = self.level;
+        }
+    }
+    /// The position in the course of the envelope, for graphs: 0 to 1 is the attack, 1 to 2 the
+    /// decay, 2 the sustain, whose level is `s`, and 3 to 4 the release. NaN when idle.
+    pub fn at(&self, s: f32) -> f32 {
+        // The part of an exponential fall that has passed, for `n` time constants.
+        let fall = |x: f32, n: f32| (-x.clamp((-n).exp(), 1.0).ln() / n).clamp(0.0, 1.0);
+        match self.stage {
+            Stage::Idle => f32::NAN,
+            Stage::Attack => fall(1.0 - self.level / 1.3, 1.466),
+            Stage::Decay if s > 0.999 => 2.0,
+            Stage::Decay => 1.0 + fall((self.level - s) / (1.0 - s), 4.0),
+            Stage::Release => 3.0 + fall(self.level / self.from.max(1e-4), 5.0),
         }
     }
     pub fn idle(&self) -> bool {
@@ -187,8 +203,11 @@ pub struct SvfK {
 impl SvfK {
     /// `reso` runs from 0 (flat) to 1 (near self-oscillation).
     pub fn new(hz: f32, reso: f32, sr: f32) -> Self {
+        Self::damped(hz, 2.0 - 1.96 * reso.clamp(0.0, 1.0).sqrt(), sr)
+    }
+    /// With the damping `k`, which is the inverse of the Q.
+    pub fn damped(hz: f32, k: f32, sr: f32) -> Self {
         let g = (PI * (hz / sr).clamp(0.0001, 0.45)).tan();
-        let k = 2.0 - 1.96 * reso.clamp(0.0, 1.0).sqrt();
         Self { g, k, h: 1.0 / (1.0 + g * (g + k)) }
     }
 }
@@ -203,6 +222,14 @@ impl Svf {
         self.a = 2.0 * v1 - self.a;
         self.b = 2.0 * v2 - self.b;
         (v2, v1, x - c.k * v1 - v2)
+    }
+}
+
+impl Svf {
+    /// The band-pass with a gain of 1 at its centre.
+    #[inline]
+    pub fn band(&mut self, x: f32, c: &SvfK) -> f32 {
+        self.run(x, c).1 * c.k
     }
 }
 
@@ -265,32 +292,72 @@ impl Ring {
     }
 }
 
+/// A Fourier transform of a fixed length, which is a power of two. `run` does not allocate.
+pub struct Fft {
+    swaps: Vec<(u32, u32)>,
+    /// Cosines and sines for each stage, one stage after the other.
+    cos: Vec<f32>,
+    sin: Vec<f32>,
+}
+
+impl Fft {
+    pub fn new(n: usize) -> Self {
+        assert!(n.is_power_of_two() && n > 1);
+        let bits = n.trailing_zeros();
+        let swaps = (0..n).map(|i| (i as u32, (i.reverse_bits() >> (usize::BITS - bits)) as u32));
+        let angles = (0..bits).flat_map(|b| (0..1usize << b).map(move |k| -PI * k as f32 / (1usize << b) as f32));
+        Self {
+            swaps: swaps.filter(|(a, b)| a < b).collect(),
+            cos: angles.clone().map(f32::cos).collect(),
+            sin: angles.map(f32::sin).collect(),
+        }
+    }
+
+    /// The forward transform in place. With `re` and `im` exchanged, this is the inverse
+    /// transform, times the length.
+    pub fn run(&self, re: &mut [f32], im: &mut [f32]) {
+        let n = self.cos.len() + 1;
+        let (re, im) = (&mut re[..n], &mut im[..n]);
+        for (a, b) in &self.swaps {
+            re.swap(*a as usize, *b as usize);
+            im.swap(*a as usize, *b as usize);
+        }
+        let mut half = 1;
+        while half < n {
+            let (cos, sin) = (&self.cos[half - 1..half * 2 - 1], &self.sin[half - 1..half * 2 - 1]);
+            for (re, im) in re.chunks_exact_mut(half * 2).zip(im.chunks_exact_mut(half * 2)) {
+                let ((ar, br), (ai, bi)) = (re.split_at_mut(half), im.split_at_mut(half));
+                let a = ar.iter_mut().zip(ai);
+                for (((ar, ai), (br, bi)), (c, s)) in a.zip(br.iter_mut().zip(bi)).zip(cos.iter().zip(sin)) {
+                    let (tr, ti) = (*br * c - *bi * s, *br * s + *bi * c);
+                    (*br, *bi) = (*ar - tr, *ai - ti);
+                    *ar += tr;
+                    *ai += ti;
+                }
+            }
+            half *= 2;
+        }
+    }
+}
+
 /// Magnitudes of the lower half spectrum. `x.len()` must be a power of two.
 pub fn spectrum(x: &[f32]) -> Vec<f32> {
+    spectrum_with(x, &[0.5, 0.5])
+}
+
+/// The same with another window, given by the factors of its cosine series. A sine with the
+/// amplitude 1 has the magnitude 1.
+pub fn spectrum_with(x: &[f32], window: &[f32]) -> Vec<f32> {
     let n = x.len();
-    let bits = n.trailing_zeros();
-    let mut re = vec![0.0f32; n];
-    let mut im = vec![0.0f32; n];
-    for (i, v) in x.iter().enumerate() {
-        let w = 0.5 - 0.5 * (TAU * i as f32 / n as f32).cos();
-        re[i.reverse_bits() >> (usize::BITS - bits)] = v * w;
-    }
-    let mut size = 2;
-    while size <= n {
-        let half = size / 2;
-        for k in 0..half {
-            let (s, c) = (-TAU * k as f32 / size as f32).sin_cos();
-            for i in (k..n).step_by(size) {
-                let j = i + half;
-                let (tr, ti) = (re[j] * c - im[j] * s, re[j] * s + im[j] * c);
-                (re[j], im[j]) = (re[i] - tr, im[i] - ti);
-                re[i] += tr;
-                im[i] += ti;
-            }
-        }
-        size *= 2;
-    }
-    (0..n / 2).map(|i| (re[i] * re[i] + im[i] * im[i]).sqrt() * 4.0 / n as f32).collect()
+    let shape = |i: usize| -> f32 {
+        let term = |(k, a): (usize, &f32)| a * (TAU * (k * i) as f32 / n as f32).cos() * if k % 2 == 0 { 1.0 } else { -1.0 };
+        window.iter().enumerate().map(term).sum()
+    };
+    let mut re: Vec<f32> = x.iter().enumerate().map(|(i, x)| x * shape(i)).collect();
+    let mut im = vec![0.0; n];
+    Fft::new(n).run(&mut re, &mut im);
+    let scale = 2.0 / (n as f32 * window[0]);
+    re.iter().zip(&im).take(n / 2).map(|(a, b)| (a * a + b * b).sqrt() * scale).collect()
 }
 
 #[cfg(test)]
@@ -312,6 +379,42 @@ mod tests {
         let peak = (0..512).max_by(|a, b| s[*a].total_cmp(&s[*b])).unwrap();
         assert_eq!(peak, 64);
         assert!((s[64] - 1.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn the_transform_is_correct_and_invertible() {
+        let mut rng = Rng::new(9);
+        let x: Vec<(f32, f32)> = (0..64).map(|_| (rng.bi(), rng.bi())).collect();
+        let (mut re, mut im): (Vec<f32>, Vec<f32>) = x.iter().copied().unzip();
+        let fft = Fft::new(64);
+        fft.run(&mut re, &mut im);
+        for k in 0..64 {
+            let sum = x.iter().enumerate().fold((0.0, 0.0), |s, (i, x)| {
+                let (b, a) = (-TAU * (i * k % 64) as f32 / 64.0).sin_cos();
+                (s.0 + x.0 * a - x.1 * b, s.1 + x.0 * b + x.1 * a)
+            });
+            assert!((sum.0 - re[k]).abs() < 1e-3 && (sum.1 - im[k]).abs() < 1e-3);
+        }
+        fft.run(&mut im, &mut re);
+        assert!(x.iter().zip(re.iter().zip(&im)).all(|(x, y)| (x.0 - y.0 / 64.0).abs() < 1e-5 && (x.1 - y.1 / 64.0).abs() < 1e-5));
+    }
+
+    #[test]
+    fn the_course_of_an_envelope_is_known() {
+        let r = EnvRates::new(0.1, 0.2, 0.5, 0.4, 48000.0);
+        let mut e = Env::default();
+        let after = |e: &mut Env, secs: f32| {
+            (0..(secs * 48000.0) as usize).for_each(|_| { e.next(&r); });
+            e.at(0.5)
+        };
+        assert!(after(&mut e, 0.1).is_nan());
+        e.trigger();
+        assert!((after(&mut e, 0.05) - 0.5).abs() < 0.01);
+        assert!((after(&mut e, 0.15) - 1.5).abs() < 0.01);
+        assert_eq!(after(&mut e, 0.3), 2.0);
+        e.release();
+        assert!((after(&mut e, 0.1) - 3.25).abs() < 0.01);
+        assert!(after(&mut e, 2.0).is_nan());
     }
 
     #[test]

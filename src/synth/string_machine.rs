@@ -16,6 +16,7 @@
 
 use super::{Info, Poly, Synth, Voice};
 use crate::dsp::{Env, EnvRates, OnePole, Ring, Svf, SvfK, blep, sin1, wrap};
+use crate::live::Report;
 use crate::params::{Curve, Defs, Smooth, Unit, p, pct, secs};
 
 /// Frames between parameter updates.
@@ -75,7 +76,6 @@ const PARAMS: Defs = &[
 
 pub static INFO: Info = Info {
     name: "String Machine Ensemble",
-    about: "divide-down strings, chorus",
     params: PARAMS,
     presets: &[
         ("Classic Section", &[
@@ -360,6 +360,19 @@ impl Synth for StringMachine {
 
             *l = a * self.level;
             *r = b * self.level;
+        }
+    }
+
+    // The envelope, and the phases of the slow LFO of the ensemble and of the phaser.
+    fn live(&self, out: &mut Report) {
+        if let Some(k) = self.poly.latest() {
+            out[0] = k.env.at(1.0);
+        }
+        if self.ens_mix > 0.0 {
+            out[1] = self.slow;
+        }
+        if self.ph_amount > 0.0 {
+            out[2] = self.phaser[0].turn;
         }
     }
 }
