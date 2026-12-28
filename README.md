@@ -251,6 +251,10 @@ sgtune render <song.sgtune> <out.wav>
 sgtune --devices
 ```
 
+On Linux and Android, a PulseAudio or PipeWire server is used if the audio system cannot be opened
+directly. That is always so in Termux, where `pkg install pulseaudio` is needed once; the server is
+started by sgtune. Another server can be given with `PULSE_SERVER`.
+
 ## Finding problems
 
 `sgtune --log events.txt` writes every key, command and change to a file, with the time. Text that

@@ -1,5 +1,5 @@
-//! Audio output through cpal. Without a usable device the engine is run against a timer, so
-//! that editing and playback display still work.
+//! Audio output through cpal, or through PulseAudio if that fails. Without a usable device the
+//! engine is run against a timer, so that editing and playback display still work.
 
 use crate::engine::{Engine, Link, pair};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
@@ -18,6 +18,8 @@ pub struct Options {
 
 enum Out {
     Stream(#[allow(dead_code)] cpal::Stream),
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    Pulse(#[allow(dead_code)] crate::pulse::Output),
     Timer(Arc<AtomicBool>),
 }
 
@@ -39,10 +41,40 @@ impl Drop for Audio {
     }
 }
 
+/// Calls cpal. In Termux there is no Java context, which is reported by cpal with a panic. After
+/// that it is not called again, since the terminal is reset by the panic hook of the interface.
+fn guarded<T>(f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    static BROKEN: AtomicBool = AtomicBool::new(false);
+    let failed = || Err("the audio system could not be started".into());
+    if BROKEN.load(Relaxed) {
+        return failed();
+    }
+    // The message of the panic would be printed, although the failure is handled.
+    let hook = cfg!(target_os = "android").then(std::panic::take_hook);
+    if hook.is_some() {
+        std::panic::set_hook(Box::new(|_| {}));
+    }
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
+    if let Some(h) = hook {
+        std::panic::set_hook(h);
+    }
+    result.unwrap_or_else(|_| {
+        BROKEN.store(true, Relaxed);
+        failed()
+    })
+}
+
 pub fn devices() -> Vec<String> {
-    let list = cpal::default_host().output_devices();
-    list.map(|l| l.filter_map(|d| Some(d.description().ok()?.name().to_string())).collect())
-        .unwrap_or_default()
+    let list = guarded(|| {
+        let list = cpal::default_host().output_devices().map_err(|e| e.to_string())?;
+        Ok(list.filter_map(|d| Some(d.description().ok()?.name().to_string())).collect::<Vec<_>>())
+    });
+    let list = list.unwrap_or_default();
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    if list.is_empty() {
+        return crate::pulse::devices();
+    }
+    list
 }
 
 pub fn open(opt: &Options) -> Audio {
@@ -50,12 +82,26 @@ pub fn open(opt: &Options) -> Audio {
     if opt.silent {
         return timer(None);
     }
-    // Some Android environments have no Java context, which is reported by cpal with a panic.
-    match std::panic::catch_unwind(|| stream(opt)) {
-        Ok(Ok(a)) => a,
-        Ok(Err(e)) => timer(Some(e)),
-        Err(_) => timer(Some("the audio system could not be started".into())),
+    match guarded(|| stream(opt)) {
+        Ok(a) => a,
+        Err(e) => fallback(opt, e),
     }
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn fallback(opt: &Options, problem: String) -> Audio {
+    log!(Audio, "open device", system = "cpal", error = problem);
+    match crate::pulse::open(opt.device.as_deref(), opt.buffer) {
+        Ok(p) => Audio { _out: Out::Pulse(p.out), link: p.link, sr: p.sr, name: p.name, problem: None },
+        // On Android the first problem is always the same, and only the second can be solved.
+        Err(e) if cfg!(target_os = "android") || e == problem => timer(Some(e)),
+        Err(e) => timer(Some(format!("{}; {e}", problem.trim_end_matches('.')))),
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+fn fallback(_: &Options, problem: String) -> Audio {
+    timer(Some(problem))
 }
 
 fn timer(problem: Option<String>) -> Audio {
@@ -166,7 +212,7 @@ where
 }
 
 /// Decaying tails otherwise reach subnormal numbers, which are slow on many processors.
-fn flush_denormals() {
+pub fn flush_denormals() {
     #[cfg(target_arch = "x86_64")]
     unsafe {
         let mut csr: u32 = 0;

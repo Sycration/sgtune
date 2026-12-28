@@ -19,6 +19,8 @@ mod midi;
 mod modulation;
 mod music;
 mod params;
+#[cfg(any(target_os = "linux", target_os = "android"))]
+mod pulse;
 mod routing;
 mod synth;
 mod ui;
