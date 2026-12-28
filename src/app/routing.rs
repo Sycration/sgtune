@@ -193,7 +193,7 @@ impl App {
     pub(super) fn pick_output(&mut self) {
         let c = self.here();
         let (Some(from), Some(route)) = (self.id_of(c), self.route(c)) else { return };
-        let (now, item) = (route.out, |label: &str, pick| Item { label: label.into(), detail: String::new(), pick });
+        let (now, item) = (route.out, |label: &str, pick| Item { label: label.into(), group: "", detail: String::new(), pick });
         let buses = self.song.buses.iter().filter(|b| self.song.can_link(from, Some(b.id)));
         let ids: Vec<Option<u32>> = [None].into_iter().chain(buses.map(|b| Some(b.id))).collect();
         let mut items: Vec<Item> =
@@ -217,6 +217,7 @@ impl App {
         let ids: Vec<Option<u32>> = [None].into_iter().chain(sources.map(Some)).collect();
         let items = ids.iter().map(|s| Item {
             label: s.map_or("Own signal", |s| self.song.source_name(s)).into(),
+            group: "",
             detail: if s.map_or(now.is_empty(), |s| now.contains(&s)) { "◆".into() } else { String::new() },
             pick: Pick::Key(*s),
         });

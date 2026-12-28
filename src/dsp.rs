@@ -292,6 +292,59 @@ impl Ring {
     }
 }
 
+/// Half of the coefficients of the half-band filter that are not 0, from the middle outwards. It
+/// has 47 taps with a Kaiser window: it is flat up to 19 kHz at 48 kHz, and what would be
+/// mirrored to below that is lowered by 80 dB.
+const TAPS: usize = 12;
+/// The length of the history, which is a power of two above 47.
+const HIST: usize = 64;
+
+/// Reduces the sample rate of a stereo signal by half.
+pub struct Halve {
+    k: [f32; TAPS],
+    past: [[f32; 2]; HIST],
+    at: usize,
+}
+
+impl Halve {
+    pub fn new() -> Self {
+        let bessel = |x: f64| {
+            let mut term = 1.0;
+            (1..40).fold(1.0, |sum, i| {
+                term *= (x / 2.0 / i as f64).powi(2);
+                sum + term
+            })
+        };
+        let mut k = std::array::from_fn(|i| {
+            let n = (2 * i + 1) as f64;
+            let window = bessel(8.0 * (1.0 - (n / (2 * TAPS) as f64).powi(2)).sqrt()) / bessel(8.0);
+            ((n * std::f64::consts::FRAC_PI_2).sin() / (n * std::f64::consts::PI) * window) as f32
+        });
+        // The gain is exactly 1 at 0 Hz.
+        let sum: f32 = k.iter().sum();
+        k.iter_mut().for_each(|k| *k *= 0.25 / sum);
+        Self { k, past: [[0.0; 2]; HIST], at: 0 }
+    }
+
+    /// Takes two frames and gives one.
+    #[inline]
+    pub fn run(&mut self, two: [[f32; 2]; 2]) -> [f32; 2] {
+        for x in two {
+            self.at = (self.at + 1) % HIST;
+            self.past[self.at] = x;
+        }
+        let tap = |d: usize| self.past[(self.at + HIST - d) % HIST];
+        const MID: usize = 2 * TAPS - 1;
+        let mut y = tap(MID).map(|x| 0.5 * x);
+        for (i, k) in self.k.iter().enumerate() {
+            let (a, b) = (tap(MID - (2 * i + 1)), tap(MID + (2 * i + 1)));
+            y[0] += k * (a[0] + b[0]);
+            y[1] += k * (a[1] + b[1]);
+        }
+        y
+    }
+}
+
 /// A Fourier transform of a fixed length, which is a power of two. `run` does not allocate.
 pub struct Fft {
     swaps: Vec<(u32, u32)>,

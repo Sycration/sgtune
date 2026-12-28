@@ -13,7 +13,7 @@ use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 /// The most values of a device.
-pub const LIVE: usize = 16;
+pub const LIVE: usize = 48;
 
 /// The values of a device. NaN stands for a value that does not exist at present, such as the
 /// course of an envelope without a note.

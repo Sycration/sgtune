@@ -989,6 +989,7 @@ impl Engine {
                 lane.events.len()
             };
             let mut next_live = c.phrase.partition_point(|e| (e.at as f64) < tick);
+            c.synth.set_tempo(bpm);
             let mut at = 0;
             while at < n {
                 // Ends come before starts at the same frame, so repeated notes are retriggered.

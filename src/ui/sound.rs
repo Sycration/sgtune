@@ -1,15 +1,14 @@
 //! The sound pane: the device chain of a track or of the master, graphs of the selected device,
 //! drum pads, and parameter cards.
 
-use super::{Dots, Rgb, Ui, balls, header, meters, rect, scope, slider, spectrum as analyzer};
+use super::{Dots, Rgb, Ui, balls, header, meters, rect, scope, shape, slider, spectrum as analyzer};
 use crate::actions::{Act, Pane};
-use crate::app::{App, Device, HandleAt, Hit, Chain};
+use crate::app::{App, Chain, Device, Drag, HandleAt, Hit, Ref, Row};
 use crate::dsp::{pitch_hz, sin1, spectrum};
 use crate::fx::{Ctx, FxKind, Slot};
 use crate::graph::{Look, View};
 use crate::midi::{self, MidiKind};
 use crate::music::{Note, PPQ};
-use crate::params::Defs;
 use crate::synth::{Kind, MAX_BLOCK, Patch, render_note};
 use ratatui::layout::Rect;
 use std::cell::RefCell;
@@ -134,9 +133,9 @@ pub fn draw(app: &mut App, ui: &mut Ui, r: Rect) {
         let kind = app.song.tracks[t].patch.kind;
         let left = rect(r.x + 1, y, 36, r.bottom() - y);
         let defs = kind.info().params;
-        let (own, kit): (Vec<usize>, Vec<usize>) =
-            app.shown_params().into_iter().partition(|i| kind.info().pad_of(defs[*i].group).is_some());
-        let groups = kit.chunk_by(|a, b| defs[*a].group == defs[*b].group).count();
+        let (own, kit): (Vec<Row>, Vec<Row>) =
+            app.rows_shown().into_iter().partition(|r| kind.info().pad_of(defs[r.param].group).is_some());
+        let groups = kit.chunk_by(|a, b| a.group == b.group).count();
         let kit_h = (kit.len() + groups * 2).saturating_sub(1) as u16;
         let cell = if left.height >= 13 + kit_h { 3 } else { 2 };
         pad_grid(app, ui, rect(left.x, left.y, left.width, cell * 4), color, t);
@@ -178,8 +177,43 @@ pub fn draw(app: &mut App, ui: &mut Ui, r: Rect) {
         y += 2;
     }
 
-    let list = app.shown_params();
+    if let Some((tabs, now)) = app.tabs() {
+        let mut x = r.x + 1;
+        // The pages of the modulation sources have a row of their own.
+        let source = |name: &str| app.mods().is_some_and(|(_, m)| m.sources.iter().any(|s| s.name == name));
+        let own: Vec<usize> = (0..tabs.len()).filter(|i| !source(tabs[*i].0)).collect();
+        for i in own {
+            let name = tabs[i].0;
+            let w = name.len() as u16 + 2;
+            if x + w > r.right() {
+                break;
+            }
+            ui.fill(rect(x, y, w, 1), if i == now { color } else { t.raised });
+            ui.text(x + 1, y, w - 1, name, if i == now { t.bg } else { t.text });
+            app.hits.push((rect(x, y, w, 1), Hit::Tab(i)));
+            x += w + 1;
+        }
+        y += 1;
+        if app.mods().is_some() {
+            y += shape::sources(app, ui, rect(r.x, y, r.width, r.bottom().saturating_sub(y).min(2)), color);
+        }
+        y += 1;
+    }
+
+    let list = app.rows_shown();
     let space = r.bottom().saturating_sub(y);
+    if app.shape().is_some() {
+        // The curve is as high as possible while all rows fit below it.
+        let cols = (r.width / 27).max(1) as usize;
+        let fits = |h: &u16| flow(&list, space.saturating_sub(h + 1).max(2), &|_| 0).last().is_none_or(|c| c.0 < cols);
+        let most = if list.is_empty() { space } else { space.saturating_sub(5).min(20) };
+        let h = (4..=most).rev().find(fits).unwrap_or(4);
+        if h <= space && r.width > 12 {
+            shape::draw(app, ui, rect(r.x + 1, y, r.width - 2, h), color);
+            y += h + 1;
+        }
+        return cards(app, ui, rect(r.x, y, r.width, r.bottom().saturating_sub(y)), color, device, &list);
+    }
     if let Device::Fx(c, k) = device
         && let FxKind::Scope | FxKind::Spectrum = app.chain(c)[k].kind
     {
@@ -212,7 +246,7 @@ pub fn draw(app: &mut App, ui: &mut Ui, r: Rect) {
     {
         // The meters must not take the place of a slider or of the curve.
         let shown = |w: u16| {
-            let fits = flow(app.device_info(device).0, &list, space, &|_| 0).last().is_some_and(|c| c.0 < (w / 27) as usize);
+            let fits = flow(&list, space, &|_| 0).last().is_some_and(|c| c.0 < (w / 27) as usize);
             fits && (wide == 0) | (top_height(app, device, &list, w, space, true) > 0 || top_height(app, device, &list, r.width, space, true) == 0)
         };
         let small = [false, true].into_iter().find(|s| r.width > meters::width(n, *s) + 2 && shown(r.width - meters::width(n, *s) - 2));
@@ -237,7 +271,10 @@ pub fn draw(app: &mut App, ui: &mut Ui, r: Rect) {
         let edge = |i: u16| r.x + 1 + (i as u32 * (r.width - 1) as u32 / units as u32) as u16;
         let area = |i: u16, n: u16| rect(edge(i), y, edge(i + n) - edge(i) - 1, top);
         if wide > 0 {
-            shapes(app, ui, area(0, wide * 2), color, device, "", &list);
+            // Graphs of the whole device have all parameters, including those that are not shown.
+            let defs = app.device_info(device).0;
+            let all: Vec<Row> = (0..defs.len()).map(|param| Row { param, group: defs[param].group, link: None }).collect();
+            shapes(app, ui, area(0, wide * 2), color, device, "", &all);
         }
         if let (Device::Midi(t, k), 1..) = (device, pictures) {
             notes(app, ui, area(wide * 2, pictures), color, t, k);
@@ -295,16 +332,19 @@ fn notes(app: &App, ui: &mut Ui, a: Rect, color: Rgb, track: usize, k: usize) {
 
 /// The height of the graphs above the sliders, such that all sliders can still be shown, and
 /// the graphs of the groups as well if possible.
-fn top_height(app: &App, device: Device, list: &[usize], width: u16, space: u16, wide: bool) -> u16 {
-    let defs = app.device_info(device).0;
+fn top_height(app: &App, device: Device, list: &[Row], width: u16, space: u16, wide: bool) -> u16 {
     let cols = (width / 27).max(1) as usize;
     let grouped = app.device_graphs(device).iter().any(|g| !g.group.is_empty());
     let mut best = (0, 0);
     for top in (0..=if wide { 14 } else { 7 }).filter(|t| *t == 0 || *t >= 3) {
         let below = space.saturating_sub(if top > 0 { top + 1 } else { 0 });
         for g in (0..=8).filter(|g| *g == 0 || *g >= 3 && grouped) {
-            let extra = |group| if drawn(app, device, group) { g } else { 0 };
-            let fits = below > 1 && flow(defs, list, below, &extra).last().is_some_and(|c| c.0 < cols);
+            let extra = |group| if drawn(app, device, list, group) { g } else { 0 };
+            let places = flow(list, below, &extra);
+            // A graph is not shown when its group would be continued in another column by it.
+            let split = |p: &[(usize, u16, Option<Row>, &str)]| p.iter().any(|i| i.1 == 0 && i.2.is_some());
+            let whole = g == 0 || !split(&places) || split(&flow(list, below, &|_| 0));
+            let fits = below > 1 && whole && places.last().is_some_and(|c| c.0 < cols);
             // Both kinds should be shown, and graphs of the device are preferred to pictures.
             let score = top.min(8) * if wide { 3 } else { 1 } + top.saturating_sub(8) + g.min(6) * 3 + if top > 0 && wide { 12 } else { 0 } + if g > 0 { 8 } else { 0 };
             if fits && score > best.0 {
@@ -315,8 +355,11 @@ fn top_height(app: &App, device: Device, list: &[usize], width: u16, space: u16,
     best.1
 }
 
-/// Whether a parameter group has graphs of its own.
-fn drawn(app: &App, device: Device, group: &'static str) -> bool {
+/// Whether a group in the list has graphs of its own. A heading can also be above connections only.
+fn drawn(app: &App, device: Device, list: &[Row], group: &'static str) -> bool {
+    if !list.iter().any(|r| r.group == group && r.link.is_none()) {
+        return false;
+    }
     let name = group_name(app, device, group);
     app.device_graphs(device).iter().any(|g| g.group == name)
 }
@@ -381,12 +424,12 @@ fn pad_grid(app: &mut App, ui: &mut Ui, r: Rect, color: Rgb, track: usize) {
 }
 
 /// The graphs of a group with their handles, side by side. The group `""` is the whole device.
-fn shapes(app: &mut App, ui: &mut Ui, r: Rect, color: Rgb, device: Device, group: &'static str, list: &[usize]) {
+fn shapes(app: &mut App, ui: &mut Ui, r: Rect, color: Rgb, device: Device, group: &'static str, list: &[Row]) {
     let t = ui.t;
     let (defs, _, _, values) = app.device_info(device);
     let whole = group.is_empty();
-    let own = |i: &&usize| whole || defs[**i].group == group;
-    let Some(from) = list.iter().find(own).copied() else { return };
+    let own = |r: &&Row| r.link.is_none() && (whole || r.group == group);
+    let Some(from) = list.iter().find(own).map(|r| r.param) else { return };
     let to = from + list.iter().filter(own).count();
     let values = values[from..to].to_vec();
     let v = View { defs: &defs[from..to], v: &values, whole };
@@ -582,12 +625,12 @@ fn sounding(app: &App, pitch: u8) -> bool {
 /// Places parameters in columns of height `h`: (column, row, parameter), or a group title.
 /// `extra` rows are left free below the title of a group.
 fn flow(
-    defs: Defs, list: &[usize], h: u16, extra: &dyn Fn(&'static str) -> u16,
-) -> Vec<(usize, u16, Option<usize>, &'static str)> {
+    list: &[Row], h: u16, extra: &dyn Fn(&'static str) -> u16,
+) -> Vec<(usize, u16, Option<Row>, &'static str)> {
     let mut out = vec![];
     let (mut col, mut y) = (0, 0u16);
-    for part in list.chunk_by(|a, b| defs[*a].group == defs[*b].group) {
-        let g = defs[part[0]].group;
+    for part in list.chunk_by(|a, b| a.group == b.group) {
+        let g = part[0].group;
         let more = extra(g);
         if y > 0 && y + part.len() as u16 + 1 + more > h {
             col += 1;
@@ -608,15 +651,92 @@ fn flow(
     out
 }
 
-fn cards(app: &mut App, ui: &mut Ui, r: Rect, color: Rgb, device: Device, list: &[usize]) {
+/// A slider with what is added by the connections: the range over which the value is moved, and its present
+/// place. For a connection, it is the amount, with the source or the target as its name.
+fn line(app: &mut App, ui: &mut Ui, r: Rect, p: Ref, row: &Row, color: Rgb) {
     let t = ui.t;
-    let defs = app.device_info(device).0;
+    let Some((track, m)) = app.mods() else { return slider(app, ui, r, p, None, color, 10) };
+    let defs = app.song.tracks[track].patch.kind.info().params;
+    if let Some((l, target)) = row.link {
+        let c = if l.off { t.dim } else { t.accent };
+        if target {
+            let d = &defs[l.param];
+            // In a narrow column, only the present place of the unmodulated value is shown.
+            let small = r.width < 34;
+            let w = if small { r.width / 2 + 2 } else { 18 };
+            let name: String = format!("→ {} {}", d.group, d.name).chars().take(w as usize - 1).collect();
+            slider(app, ui, r, p, Some(&name), c, w + if small { 2 } else { 4 });
+            return zero(app, ui, r.x + w, r.y, row.param, &l, small);
+        }
+        // The number at the end is kept when the name is too long.
+        let name = m.sources[l.source].name;
+        let name = match name.rsplit_once(' ') {
+            Some((word, n)) if name.len() > 7 => format!("↳ {}{n}", &word[..word.len().min(6)]),
+            _ => format!("↳ {name}"),
+        };
+        let w = 10.max(name.chars().count() as u16 + 1);
+        slider(app, ui, r, p, Some(&name), c, w + 4);
+        return zero(app, ui, r.x + w, r.y, row.param, &l, false);
+    }
+    slider(app, ui, r, p, None, color, 10);
+    let Some((_, Hit::Param(_, bar, _))) = app.hits.last().copied() else { return };
+    let values = &app.song.tracks[track].patch.values;
+    let (d, v) = (&defs[row.param], values[row.param]);
+    let base = d.norm(v);
+    let (mut low, mut high, mut now) = (base, base, None);
+    for l in app.links().iter().filter(|l| l.param == row.param && !l.off) {
+        let amount = values[m.at(l.slot, crate::modulation::AMOUNT)];
+        low += if l.both_ways { -amount.abs() } else { amount.min(0.0) };
+        high += if l.both_ways { amount.abs() } else { amount.max(0.0) };
+        now = app.live.get(crate::modulation::PLACES + l.slot);
+    }
+    if high > low {
+        let from = if d.bipolar() { 0.5 } else { 0.0 };
+        for i in 0..bar.width {
+            let at = (i as f32 + 0.5) / bar.width as f32;
+            if (low..=high).contains(&at) {
+                let filled = at > base.min(from) && at < base.max(from);
+                ui.put(bar.x + i, bar.y, if filled { "━" } else { "╌" }, t.accent);
+            }
+        }
+        // The unmodulated value, with the same signs as on the rows of the connections.
+        let sign = if low >= base { "├" } else if high <= base { "┤" } else { "┼" };
+        ui.put(shape::cell(bar, base, 0.0).0, bar.y, sign, t.bright);
+        if let Some(n) = now {
+            ui.put(bar.x + shape::cell(bar, n, 0.0).0 - bar.x, bar.y, "●", t.bright);
+        }
+    }
+    // While a source is dragged, the possible targets are marked.
+    if let Drag::Source { moved: true, .. } = app.drag
+        && m.target_of(d).is_some()
+    {
+        let over = app.hover.is_some_and(|(x, y)| y == r.y && (r.x..r.right()).contains(&x));
+        if over {
+            ui.fill(r, t.accent);
+        }
+        ui.text(r.x, r.y, 10, d.name, if over { t.bg } else { t.accent });
+    }
+}
+
+/// The switch for the place of the unmodulated value in the range of a connection.
+fn zero(app: &mut App, ui: &mut Ui, x: u16, y: u16, amount: usize, l: &crate::modulation::Link, small: bool) {
+    let t = ui.t;
+    let now = app.zero(l);
+    for (i, (z, sign)) in crate::app::Zero::ALL.into_iter().filter(|a| !small || a.0 == now).enumerate() {
+        let at = rect(x + i as u16, y, 1, 1);
+        ui.put(at.x, y, sign, if z != now { t.dim } else if l.off { t.text } else { t.bright });
+        app.hits.push((at, Hit::Zero(amount, (!small).then_some(z))));
+    }
+}
+
+fn cards(app: &mut App, ui: &mut Ui, r: Rect, color: Rgb, device: Device, list: &[Row]) {
+    let t = ui.t;
     let fit = (r.width / 27).max(1) as usize;
     let h = r.height.max(2);
     // Graphs are shown as large as possible without an additional column.
-    let drawn = |g| drawn(app, device, g);
-    let columns = |gh: u16| flow(defs, list, h, &|g| if drawn(g) { gh } else { 0 }).last().map_or(1, |i| i.0 + 1);
-    let place = |h: u16, gh: u16| flow(defs, list, h, &|g| if drawn(g) { gh } else { 0 });
+    let drawn = |g| drawn(app, device, list, g);
+    let columns = |gh: u16| flow(list, h, &|g| if drawn(g) { gh } else { 0 }).last().map_or(1, |i| i.0 + 1);
+    let place = |h: u16, gh: u16| flow(list, h, &|g| if drawn(g) { gh } else { 0 });
     // Whether a group is continued in another column.
     let split = |h: u16, gh: u16| place(h, gh).iter().any(|i| i.1 == 0 && i.2.is_some());
     let gh = (3..=8).rev().find(|gh| columns(*gh) <= fit.max(columns(0)) && (!split(h, *gh) || split(h, 0))).unwrap_or(0);
@@ -626,7 +746,7 @@ fn cards(app: &mut App, ui: &mut Ui, r: Rect, color: Rgb, device: Device, list: 
     let with: Vec<&str> = items.iter().map(|i| i.3).filter(|g| gh > 0 && drawn(g)).collect();
     let total = items.last().map_or(1, |i| i.0 + 1);
     let w = (r.width / fit.min(total) as u16).min(36);
-    let sel = items.iter().find(|i| i.2 == Some(app.param)).map_or(0, |i| i.0);
+    let sel = items.iter().find(|i| i.2.is_some_and(|r| r.param == app.param)).map_or(0, |i| i.0);
     // The columns are scrolled only as far as needed for the selected parameter.
     let first = (sel + 1).saturating_sub(fit).max(if sel + fit >= total { total.saturating_sub(fit) } else { 0 }).min(sel);
     for (col, y, param, group) in items {
@@ -641,7 +761,7 @@ fn cards(app: &mut App, ui: &mut Ui, r: Rect, color: Rgb, device: Device, list: 
                     shapes(app, ui, rect(x, r.y + y + 1, w - 2, gh), color, device, group, list);
                 }
             }
-            Some(i) => slider(app, ui, rect(x, r.y + y, w - 2, 1), App::device_ref(device, i), color, 10),
+            Some(row) => line(app, ui, rect(x, r.y + y, w - 2, 1), App::device_ref(device, row.param), &row, color),
         }
     }
     if first > 0 {

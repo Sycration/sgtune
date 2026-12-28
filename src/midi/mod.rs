@@ -176,6 +176,13 @@ impl MidiKind {
         MidiKind::BouncingBalls,
     ];
 
+    /// All MIDI effects by function, in the order of the menus. Each is in exactly one group.
+    pub const GROUPS: &[(&str, &[MidiKind])] = &[
+        ("Patterns", &[MidiKind::Arpeggiator, MidiKind::Ratchet, MidiKind::Echo, MidiKind::BouncingBalls]),
+        ("Chords & pitch", &[MidiKind::Chord, MidiKind::Strum, MidiKind::Scale, MidiKind::Transpose]),
+        ("Dynamics & timing", &[MidiKind::Velocity, MidiKind::Length, MidiKind::Humanizer, MidiKind::Chance]),
+    ];
+
     pub fn info(self) -> &'static MidiInfo {
         match self {
             MidiKind::Arpeggiator => &arpeggiator::INFO,

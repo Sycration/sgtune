@@ -9,6 +9,7 @@ pub mod overlay;
 mod roll;
 mod route;
 mod scope;
+pub mod shape;
 mod song;
 mod sound;
 mod spectrum;
@@ -367,7 +368,9 @@ fn quiet_traces_fill_the_height() {
 }
 
 /// One parameter as a slider row: name, bar, value.
-pub fn slider(app: &mut App, ui: &mut Ui, r: Rect, p: Ref, color: Rgb, name_w: u16) {
+///
+/// `label` is shown in place of the name.
+pub fn slider(app: &mut App, ui: &mut Ui, r: Rect, p: Ref, label: Option<&str>, color: Rgb, name_w: u16) {
     let t = ui.t;
     let d = app.def(p);
     let v = app.get(p);
@@ -375,12 +378,13 @@ pub fn slider(app: &mut App, ui: &mut Ui, r: Rect, p: Ref, color: Rgb, name_w: u
     if on {
         ui.fill(r, t.raised);
     }
-    ui.text(r.x, r.y, name_w, d.name, if on { t.bright } else { t.text });
+    ui.text(r.x, r.y, name_w, label.unwrap_or(d.name), if on { t.bright } else { t.text });
     let val_w = match d.curve {
         crate::params::Curve::Choice(items) => {
             let longest = items.iter().map(|i| i.chars().count()).max().unwrap_or(0) as u16 + 1;
-            // At least one cell per choice is kept for the rail.
-            longest.min(r.width.saturating_sub(name_w + items.len() as u16)).max(7)
+            let room = r.width.saturating_sub(name_w);
+            // At least one cell per choice is kept for the rail. A longer list has an ordinary rail.
+            if items.len() as u16 + 7 > room { longest.min(room / 2) } else { longest.min(room - items.len() as u16).max(7) }
         }
         _ => 7,
     };
@@ -388,7 +392,9 @@ pub fn slider(app: &mut App, ui: &mut Ui, r: Rect, p: Ref, color: Rgb, name_w: u
     let n = d.norm(v);
     let c = if on { color.mix(t.bright, 0.25) } else { color };
     let from = if d.bipolar() { 0.5 } else { 0.0 };
-    if let crate::params::Curve::Choice(items) = d.curve {
+    if let crate::params::Curve::Choice(items) = d.curve
+        && items.len() as u16 <= bar.width
+    {
         // The choices are shown as positions on a rail.
         let k = items.len() as u16;
         let w = (bar.width / k).max(1);
@@ -405,7 +411,8 @@ pub fn slider(app: &mut App, ui: &mut Ui, r: Rect, p: Ref, color: Rgb, name_w: u
         if d.bipolar() {
             ui.put(bar.x + bar.width / 2, r.y, "┿", if (n - 0.5).abs() < 0.03 { c } else { t.dim });
         }
-        ui.right(r.right(), r.y, &d.show(v), if on { t.bright } else { t.dim });
+        let s: String = d.show(v).chars().take(val_w as usize).collect();
+        ui.right(r.right(), r.y, &s, if on { t.bright } else { t.dim });
     }
     app.hits.push((r, Hit::Param(p, bar, false)));
 }

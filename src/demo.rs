@@ -6,7 +6,7 @@
 use crate::dsp::Rng;
 use crate::fx::{FxKind, Slot};
 use crate::music::{Clip, Note, PPQ, SCALES, Song, mix};
-use crate::params::{Defs, with_changes};
+use crate::params::{Defs, Unit, with_changes};
 use crate::synth::{Kind, Preset};
 
 const S16: i64 = PPQ / 4;
@@ -365,7 +365,7 @@ pub fn mutate(defs: Defs, presets: &[Preset], seed: u32) -> Vec<f32> {
     for (d, v) in defs.iter().zip(&mut values) {
         // Levels are left alone, so that the result is always audible.
         let level = d.name == "Level" && !d.group.starts_with("Op ") || matches!(d.name, "Output" | "Makeup");
-        if level || !r.chance(0.45) {
+        if level || d.unit == Unit::Data || !r.chance(0.45) {
             continue;
         }
         *v = match d.stepped() {

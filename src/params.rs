@@ -30,6 +30,9 @@ pub enum Unit {
     Pan,
     /// A MIDI pitch, shown as the name of the note.
     Pitch,
+    /// A part of a drawn curve or of a connection. These have no slider, and are only stored in songs
+    /// when they differ from the default.
+    Data,
 }
 
 #[derive(Clone, Copy)]
@@ -137,7 +140,7 @@ impl ParamDef {
         match self.unit {
             Unit::Pitch => crate::music::pitch_name(v as u8),
             Unit::None if self.curve == Curve::Int => format!("{v:.0}"),
-            Unit::None => format!("{v:.2}"),
+            Unit::None | Unit::Data => format!("{v:.2}"),
             Unit::Deg => format!("{v:.0}°"),
             Unit::Pct => format!("{:.0}%", v * 100.0),
             Unit::Hz if v >= 10_000.0 => format!("{:.1}k", v / 1000.0),
@@ -210,7 +213,8 @@ pub fn with_changes(defs: Defs, changes: &[(&str, f32)]) -> Vec<f32> {
 }
 
 pub fn to_map(defs: Defs, v: &[f32]) -> BTreeMap<String, f32> {
-    defs.iter().zip(v).map(|(d, v)| (d.id(), *v)).collect()
+    let stored = defs.iter().zip(v).filter(|(d, v)| d.unit != Unit::Data || **v != d.def);
+    stored.map(|(d, v)| (d.id(), *v)).collect()
 }
 
 /// Missing entries take the default, so files from other versions can be loaded.

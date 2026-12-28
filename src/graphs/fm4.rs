@@ -1,153 +1,172 @@
-//! The resulting wave of the four operators, their envelopes and the output envelope of the 4-Op FM.
+//! The resulting wave of the 4-Op FM, the waves and the envelopes of its operators, the filter,
+//! the LFOs and the modulation envelopes.
 
-use crate::dsp::sin1;
-use crate::graph::{ADSR, Graph, Handle, Look, View, adsr, adsr_pos, sine};
+use crate::graph::{ADSR, Graph, Handle, Look, Pass, View, filter_gain, gain_pos, hz_at, hz_pos};
 use crate::lfo_graph;
+use crate::synth::fm4::{ALGOS, MAX_RESO, lfo_wave, ratio, shape};
 
-/// The handle of the level, at the left of the panel of the operator.
-macro_rules! op_level {
-    ($op:literal, $i:literal) => {
-        Handle::new(None, Some(concat!($op, ".level")), |v| {
-            ($i as f32 * 0.25 + 0.012, 0.94 * v.get(concat!($op, ".level")).powi(2))
-        })
+/// The wave of an operator, with its phase and level.
+macro_rules! op_graph {
+    ($group:literal) => {
+        Graph::new($group, |v, x| 0.5 + 0.45 * v.get("Level") * own(v, 2.0 * x), &[
+            Handle::new(Some("Phase"), Some("Level"), |v| (v.norm("Phase"), 0.5 + 0.45 * v.get("Level"))).span(1.0, 0.45),
+        ])
+        .look(Look::Wave)
     };
 }
 
-/// The handle of the decay time, on the curve at 0.4 of the decay time, where the decaying part
-/// has fallen by one time constant.
-macro_rules! op_decay {
-    ($op:literal, $i:literal) => {
-        Handle::new(Some(concat!($op, ".decay")), None, |v| {
-            let t = 0.4 * v.get(concat!($op, ".decay"));
-            let u = ((t / T0).ln() / TLEN).clamp(0.0, 0.96);
-            let (l, s) = (v.get(concat!($op, ".level")), v.get("env.sustain"));
-            ($i as f32 * 0.25 + u * 0.25, 0.94 * op_gain(l, v.get(concat!($op, ".decay")), s, t))
+/// An envelope with two decays. `$live` is the position of its course in the report.
+macro_rules! env_graph {
+    ($group:literal, $live:literal) => {
+        Graph::new($group, envelope, &[
+            Handle::new(Some("Attack"), None, |v| (v.norm("Attack") * ADSR[0], 0.94)).span(ADSR[0], 1.0),
+            Handle::new(Some("Decay"), Some("Break"), |v| {
+                let [_, d, _] = widths(v);
+                (d, 0.94 * v.get("Break") * slow(v, v.get("Decay")))
+            })
+            .span(ADSR[1], 0.94),
+            Handle::new(None, Some("Fall dB/s"), |v| {
+                let [_, d, _] = widths(v);
+                (d + ADSR[2], 0.94 * v.get("Break") * slow(v, v.get("Decay") + 1.0))
+            })
+            .span(1.0, -0.94),
+            Handle::new(Some("Release"), None, |v| {
+                let [_, d, r] = widths(v);
+                (d + ADSR[2] + r, 0.0)
+            })
+            .span(ADSR[3], 1.0),
+        ])
+        .now(|v, l, line| {
+            if let Some(at) = l.get($live) {
+                let [a, d, r] = widths(v);
+                line(match at {
+                    _ if at < 1.0 => at * a,
+                    _ if at < 2.0 => a + (at - 1.0) * (d - a),
+                    _ if at < 3.0 => d + (at - 2.0) * ADSR[2],
+                    _ => d + ADSR[2] + (at - 3.0) * r,
+                });
+            }
         })
-        // The decay range of 0.02 to 15 s is a factor of 750.
-        .span(0.25 * 6.62 / TLEN, 1.0)
     };
 }
 
 pub const GRAPHS: &[Graph] = &[
     Graph::new("", wave, &[
-        Handle::new(Some("shape.bright"), Some("shape.feedback"), |v| {
-            (v.norm("shape.bright"), 0.08 + 0.84 * v.norm("shape.feedback"))
+        Handle::new(Some("fm.amount"), Some("fm.feedback"), |v| {
+            (v.norm("fm.amount"), 0.08 + 0.84 * v.norm("fm.feedback"))
         })
         .span(1.0, 0.84),
     ])
     .look(Look::Wave),
-    Graph::new("", operators, &[
-        op_level!("op_a", 0),
-        op_decay!("op_a", 0),
-        op_level!("op_b", 1),
-        op_decay!("op_b", 1),
-        op_level!("op_c", 2),
-        op_decay!("op_c", 2),
-        op_level!("op_d", 3),
-        op_decay!("op_d", 3),
+    op_graph!("Op A"),
+    env_graph!("Op A env", 0),
+    op_graph!("Op B"),
+    env_graph!("Op B env", 1),
+    op_graph!("Op C"),
+    env_graph!("Op C env", 2),
+    op_graph!("Op D"),
+    env_graph!("Op D env", 3),
+    Graph::new("Filter", filter, &[
+        // The range of 30 Hz to 18 kHz is 0.926 of the axis.
+        Handle::new(Some("Cutoff"), Some("Reso"), |v| (hz_pos(v.get("Cutoff")), 0.25 + 0.65 * v.get("Reso")))
+            .span(0.926, 0.65),
     ])
     .look(Look::Area)
-    .now(|v, l, line| {
-        for op in (0..4).filter(|op| v.get(&id(*op, "level")) > 0.0) {
-            if let Some(at) = l.get(1 + op) {
-                // The decay lasts for 1.6 times the parameter.
-                let t = 1.6 * v.get(&id(op, "decay")) * (at - 1.0).clamp(0.0, 1.0);
-                line((op as f32 + ((t.max(T0) / T0).ln() / TLEN).min(0.94)) * 0.25);
-            }
-        }
-    }),
-    Graph::new("Env", gate, &[
-        Handle::new(Some("Attack"), None, |v| (v.norm("Attack") * ADSR[0], 0.94)).span(ADSR[0], 1.0),
-        Handle::new(Some("Release"), None, |v| (v.norm("Attack") * ADSR[0] + ADSR[2] + v.norm("Release") * ADSR[3], 0.0))
-            .span(ADSR[3], 1.0),
-    ])
-    .now(|v, l, line| {
-        if let Some(at) = l.get(0) {
-            line(adsr_pos(v.norm("Attack"), 0.0, v.norm("Release"), at));
-        }
-    }),
-    lfo_graph!("Trem", 5, "Rate", |v: &View| v.norm("Depth"), ["Depth"], sine),
+    .now(|_, l, line| l.get(8).into_iter().for_each(|hz| line(hz_pos(hz)))),
+    env_graph!("Env 1", 4),
+    env_graph!("Env 2", 5),
+    lfo_graph!("LFO 1", 6, "Rate", |_: &View| 1.0, [], lfo),
+    lfo_graph!("LFO 2", 7, "Rate", |_: &View| 1.0, [], lfo),
 ];
 
-const RATIO: [f32; 12] = [0.5, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 11.0, 14.0];
-/// For each algorithm: the modulators of A, B and C as bit sets, and the set of carriers.
-const ALGOS: [([u8; 3], u8); 6] = [
-    ([0b0010, 0b0100, 0b1000], 0b0001),
-    ([0b0010, 0, 0b1000], 0b0101),
-    ([0b1110, 0, 0], 0b0001),
-    ([0b1000, 0b1000, 0b1000], 0b0111),
-    ([0b0010, 0b1100, 0], 0b0001),
-    ([0, 0, 0], 0b1111),
-];
-const OPS: [&str; 4] = ["op_a", "op_b", "op_c", "op_d"];
-/// The pitch of the drawn note (middle C) and the sample rate that limits the operators.
-const HZ: f32 = 261.63;
-const SR: f32 = 48000.0;
-
-/// The ids of the parameters of an operator.
-fn id(op: usize, what: &str) -> String {
-    format!("{}.{what}", OPS[op])
+/// The wave of the operator of a group at a phase in cycles.
+fn own(v: &View, t: f32) -> f32 {
+    let sign = if v.get("Invert") > 0.5 { -1.0 } else { 1.0 };
+    sign * shape(v.get("Wave") as usize, t + v.get("Phase") / 360.0, 0.0)
 }
 
-/// Two cycles of the output for a note at full velocity, with all operators at the start of
-/// their envelopes. The two detuned channels and the tremolo are left out. The feedback is the
-/// fixed point of the loop, as the state of the loop follows the output within a sample.
+/// The end of the attack and of the first decay, and the width of the release.
+fn widths(v: &View) -> [f32; 3] {
+    let a = v.norm("Attack") * ADSR[0];
+    [a, a + v.norm("Decay") * ADSR[1], v.norm("Release") * ADSR[3]]
+}
+
+/// The course of the second decay after a time in seconds.
+fn slow(v: &View, t: f32) -> f32 {
+    10f32.powf(-v.get("Fall dB/s") * t / 20.0)
+}
+
+/// The second decay is shown for one second.
+fn envelope(v: &View, x: f32) -> f32 {
+    let [a, d, r] = widths(v);
+    let (brk, decay) = (v.get("Break"), v.get("Decay"));
+    let hold = d + ADSR[2];
+    0.94 * if x < a {
+        1.3 * (1.0 - (-1.466 * x / a).exp())
+    } else if x < d {
+        let t = (x - a) / (d - a);
+        (1.0 - brk) * (-4.0 * t).exp() + brk * slow(v, t * decay)
+    } else if x < hold {
+        brk * slow(v, decay + (x - d) / ADSR[2])
+    } else if x < hold + r {
+        brk * slow(v, decay + 1.0) * (-5.0 * (x - hold) / r).exp()
+    } else {
+        0.0
+    }
+}
+
+const OPS: [&str; 4] = ["op_a", "op_b", "op_c", "op_d"];
+/// The pitch of the drawn note, middle C.
+const HZ: f32 = 261.63;
+
+/// Two cycles of the sum of the carriers for a note at full velocity, with all envelopes at their
+/// highest level. The detune, the filter and the modulation slots are left out.
 fn wave(v: &View, x: f32) -> f32 {
-    let (mods, carriers) = ALGOS[(v.get("shape.routing") as usize).min(5)];
-    let depth = (500.0 / HZ).powf(0.35).min(1.6) * (0.25 + v.get("shape.bright") * 1.5);
+    let (mods, carriers) = ALGOS[(v.get("fm.algorithm") as usize).min(ALGOS.len() - 1)];
+    let get = |op: usize, name: &str| v.get(&format!("{}.{name}", OPS[op]));
     let count = carriers.count_ones() as f32;
-    let mut ratio = [0.0; 4];
-    let mut gain = [0.0; 4];
-    for op in 0..4 {
-        ratio[op] = RATIO[(v.get(&id(op, "ratio")) as usize).min(11)];
-        let g = v.get(&id(op, "level"));
-        gain[op] = if carriers >> op & 1 == 1 {
-            g * g * 0.42 / count.sqrt()
-        } else {
-            let top = (1.0 - (HZ * ratio[op] - SR * 0.25) / (SR * 0.1)).clamp(0.0, 1.0);
-            g * g * depth * top
+    let mut o = [0.0f32; 4];
+    for op in (0..4).rev() {
+        let r = ratio(get(op, "ratio"), get(op, "fine")) + get(op, "offset") / HZ;
+        let sign = if get(op, "invert") > 0.5 { -1.0 } else { 1.0 };
+        let at = |shift: f32| {
+            sign * shape(get(op, "wave") as usize, 2.0 * x * r + get(op, "phase") / 360.0 + shift, 0.0)
         };
-    }
-    let ph = |op: usize| 2.0 * x * ratio[op];
-    let fb = v.get("shape.feedback");
-    let fb = fb * fb * 0.35;
-    let mut o3 = sin1(ph(3));
-    for _ in 0..3 {
-        o3 = sin1(ph(3) + fb * o3);
-    }
-    let mut o = [0.0, 0.0, 0.0, o3 * gain[3]];
-    for op in (0..3).rev() {
-        let m: f32 = (op + 1..4).filter(|j| mods[op] >> j & 1 == 1).map(|j| o[j]).sum();
-        o[op] = sin1(ph(op) + m) * gain[op];
+        let level = get(op, "level").powi(2);
+        let y = if op == 3 {
+            // A few passes of the loop, since its state follows the output within a sample.
+            let feedback = v.get("fm.feedback").powi(2) * 2.0 * level;
+            (0..3).fold(at(0.0), |y, _| at(y * sign * feedback))
+        } else {
+            at((op + 1..4).filter(|j| mods[op] >> j & 1 == 1).map(|j| o[j]).sum())
+        };
+        o[op] = y * level
+            * if carriers >> op & 1 == 1 {
+                0.8 / count.sqrt()
+            } else {
+                v.get("fm.amount") * (500.0 / HZ).powf(get(op, "key_level")).min(1.6)
+            };
     }
     let sum: f32 = (0..4).filter(|j| carriers >> j & 1 == 1).map(|j| o[j]).sum();
-    0.5 + 0.45 * (sum * 1.6 * 1.2).clamp(-1.0, 1.0)
+    0.5 + 0.45 * sum.clamp(-1.0, 1.0)
 }
 
-/// Each operator has a quarter of the width, on a logarithmic time axis from 2 ms to 15 s.
-const T0: f32 = 0.002;
-/// ln(7500), the length of the time axis.
-const TLEN: f32 = 8.9227;
-
-/// The gain of an operator at a time after the start. The envelope falls to the sustain with
-/// four time constants in 1.6 times the decay time; the gain is the square of the level.
-fn op_gain(level: f32, decay: f32, sustain: f32, t: f32) -> f32 {
-    level * level * (sustain + (1.0 - sustain) * (-4.0 * t / (1.6 * decay)).exp())
+fn filter(v: &View, x: f32) -> f32 {
+    let (hz, cut, reso) = (hz_at(x), v.get("Cutoff"), v.get("Reso") * MAX_RESO);
+    let pole = 1.0 / (1.0 + (hz / cut).powi(2)).sqrt();
+    let low = |reso| filter_gain(Pass::Low, cut, reso, hz);
+    let gain = match v.get("Type") as usize {
+        0 => 1.0,
+        1 => pole,
+        2 => low(reso),
+        3 => low(reso) * pole,
+        4 => low(reso) * low(0.0),
+        5 => filter_gain(Pass::High, cut, reso, hz),
+        _ => filter_gain(Pass::Band, cut, reso, hz),
+    };
+    gain_pos(gain, 0.6, 60.0)
 }
 
-fn operators(v: &View, x: f32) -> f32 {
-    let i = ((x * 4.0) as usize).min(3);
-    let u = x * 4.0 - i as f32;
-    // A gap between the operators.
-    if u > 0.96 {
-        return 0.0;
-    }
-    let t = T0 * (u * TLEN).exp();
-    0.94 * op_gain(v.get(&id(i, "level")), v.get(&id(i, "decay")), v.get("env.sustain"), t)
-}
-
-
-/// The level of the output: attack, a hold and the release.
-fn gate(v: &View, x: f32) -> f32 {
-    adsr(v.norm("Attack"), 0.0, 1.0, v.norm("Release"), x)
+fn lfo(v: &View, t: f32) -> f32 {
+    lfo_wave(v.get("Wave") as usize, t as u32, t.fract())
 }

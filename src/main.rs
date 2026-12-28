@@ -16,6 +16,7 @@ mod graphs;
 mod input;
 mod live;
 mod midi;
+mod modulation;
 mod music;
 mod params;
 mod routing;

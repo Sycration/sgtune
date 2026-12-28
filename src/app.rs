@@ -11,9 +11,10 @@ use crate::fx::{FxKind, MAX_CHAIN, Slot};
 use crate::live::Live;
 use crate::midi::{self, MidiKind, MidiSlot};
 use crate::music::*;
-use crate::params::{Defs, ParamDef, with_changes, expanded};
+use crate::params::{Defs, ParamDef, Unit, with_changes, expanded};
 use crate::routing::SEND;
-use crate::synth::{Kind, Patch, Preset};
+use crate::synth::{Tab, Kind, Patch, Preset};
+pub use modulation::Zero;
 use crate::ui::{overlay, theme::THEMES};
 use ratatui::crossterm::event::KeyModifiers;
 use ratatui::layout::Rect;
@@ -24,7 +25,9 @@ use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+mod modulation;
 mod routing;
+pub use modulation::Row;
 pub use routing::{Cell, Col};
 
 /// A strip and its chain of effects: that of a track or bus, given by index, or of the master.
@@ -81,6 +84,20 @@ pub enum Pick {
     Key(Option<u32>),
     /// The sound of a pad in a preset.
     PadSound(usize, u8),
+    /// A new connection from a source to a parameter.
+    Connect(usize, usize),
+    Set(Ref, f32),
+    /// A parameter or a source to be shown.
+    Param(usize),
+    Source(usize),
+    /// Settings of the selected connection.
+    ChangeSource,
+    ScaleBy,
+    LinkCurve,
+    Zero(Zero),
+    Disconnect,
+    /// A standard shape for the drawn curve.
+    Shape(usize),
     Scale(u8),
     Root(u8),
     Beats(u8),
@@ -102,6 +119,8 @@ pub enum Next {
 
 pub struct Item {
     pub label: String,
+    /// The heading above it and its neighbours of the same group, or "".
+    pub group: &'static str,
     pub detail: String,
     pub pick: Pick,
 }
@@ -112,6 +131,8 @@ pub enum Ask {
     Tempo,
     Swing,
     Value(Ref),
+    /// The bend of a connection in percent.
+    Bend(Ref),
 }
 
 pub enum Modal {
@@ -143,6 +164,15 @@ pub enum Hit {
     RollVel,
     Param(Ref, Rect, bool),
     Pad(u8),
+    /// A part of the instrument, such as an operator.
+    Tab(usize),
+    /// A modulation source.
+    Source(usize),
+    /// Sets where the unmodulated value is in the range of a connection, given by the parameter of its amount.
+    /// Without a place, the next one is set.
+    Zero(usize, Option<Zero>),
+    /// The editor of a drawn curve.
+    Shape(Rect),
     /// A graph with handles. The nearest one in `App::handles` is dragged.
     Graph(Rect),
     /// A device in the sound pane, by position.
@@ -207,6 +237,13 @@ pub enum Drag {
     /// of the pointer.
     Handle { h: HandleAt, from: (f32, f32), start: (f32, f32), at: (u16, u16) },
     Param { r: Ref, from: f32, at: (u16, u16), rect: Rect, vertical: bool },
+    /// A modulation source on its way to a parameter.
+    Source { source: usize, moved: bool },
+    /// A point of a drawn curve, a bend with its value and the row at the press, and level steps that are drawn
+    /// from the last cell.
+    Point { i: usize, area: Rect },
+    Bend { i: usize, from: f32, y: u16 },
+    Steps { last: (u16, u16), area: Rect, moved: bool },
     /// The pointer at the press, the pressed note, and all notes at that time.
     Notes { grab: (i64, usize), note: usize, orig: Vec<Note>, moved: bool, click: Click },
     /// The start or the end of the selected notes. `new` is set when they were added by the press.
@@ -367,6 +404,8 @@ pub struct App {
     pub row_h: u16,
     pub roll: Roll,
     pub param: usize,
+    /// The point of the drawn curve that is edited with keys.
+    pub point: Option<usize>,
     /// The selected device in the sound pane, as an index into `devices()`.
     pub device: usize,
     pub mix_row: usize,
@@ -415,6 +454,8 @@ pub struct App {
     pub theme: usize,
     /// The last chosen preset, for stepping on from an edited sound.
     preset_at: usize,
+    /// The tab that is shown while a parameter without a tab is selected.
+    tab: usize,
     clip_buf: Option<Clip>,
     note_buf: Vec<Note>,
     idea: Option<Idea>,
@@ -474,6 +515,7 @@ impl App {
                 seen: None,
             },
             param: 0,
+            point: None,
             device: 0,
             mix_row: 0,
             place: Place::Track,
@@ -507,6 +549,7 @@ impl App {
             peaks: vec![0.0; crate::engine::METERS],
             theme: files::load_theme().min(THEMES.len() - 1),
             preset_at: 0,
+            tab: 0,
             clip_buf: None,
             note_buf: vec![],
             idea: None,
@@ -1273,7 +1316,8 @@ impl App {
     }
     pub fn focused(&self) -> Option<Ref> {
         match self.focus {
-            Pane::Sound => self.current().map(|d| Self::device_ref(d, self.param)),
+            // A page can be without parameters.
+            Pane::Sound => self.current().map(|d| Self::device_ref(d, self.param)).filter(|r| self.def(*r).unit != Unit::Data),
             Pane::Mix if self.place == Place::Master => Some(Ref::Master(self.master_row)),
             Pane::Mix if self.on_track() && self.tr().is_none() => None,
             // The sends are below the parameters of the strip.
@@ -1313,10 +1357,66 @@ impl App {
         }
     }
 
-    /// The parameters that are shown: all of them, or those of the selected pad and of the kit.
+    /// The tabs of the instrument and the one that is shown, which is that of the selected
+    /// parameter if it has one.
+    pub fn tabs(&self) -> Option<(&'static [Tab], usize)> {
+        let Some(Device::Synth(t)) = self.current() else { return None };
+        let info = self.song.tracks[t].patch.kind.info();
+        let own = info.params.get(self.param).and_then(|d| info.tab_of(d.group));
+        (!info.tabs.is_empty()).then(|| (info.tabs, own.unwrap_or(self.tab).min(info.tabs.len() - 1)))
+    }
+
+    /// Shows a tab. The cursor is moved to the parameter at the same place in it.
+    pub fn open_tab(&mut self, to: usize) {
+        let (Some((tabs, now)), Some(Device::Synth(t))) = (self.tabs(), self.current()) else { return };
+        let info = self.song.tracks[t].patch.kind.info();
+        let to = to.min(tabs.len() - 1);
+        if let Some(m) = info.mods {
+            let place = self.shown_params().iter().position(|i| *i == self.param);
+            self.point = None;
+            self.tab = to;
+            let rows: Vec<usize> = self.tab_rows(to).iter().map(|r| r.param).collect();
+            // On a page without parameters, one that is never shown is selected.
+            self.param = rows.get(place.unwrap_or(0)).or(rows.last()).copied().unwrap_or(m.at(0, crate::modulation::SOURCE));
+            return;
+        }
+        let of = |tab| (0..info.params.len()).filter(move |i| info.tab_of(info.params[*i].group) == Some(tab));
+        if let Some(place) = of(now).position(|i| i == self.param) {
+            self.param = of(to).nth(place).or(of(to).last()).unwrap_or(0);
+        }
+        self.tab = to;
+    }
+
+    /// The rows of a tab, with the connections.
+    fn tab_rows(&self, tab: usize) -> Vec<Row> {
+        let Some(Device::Synth(t)) = self.current() else { return vec![] };
+        let info = self.song.tracks[t].patch.kind.info();
+        let own = |i: &usize| info.tab_of(info.params[*i].group) == Some(tab);
+        self.with_links((0..info.params.len()).filter(own).collect(), tab)
+    }
+
+    /// The rows of the sound pane: the parameters of `shown_params`, with their headings.
+    pub fn rows_shown(&self) -> Vec<Row> {
+        if let (Some(_), Some((_, tab))) = (self.mods(), self.tabs()) {
+            return self.tab_rows(tab);
+        }
+        let Some(d) = self.current() else { return vec![] };
+        let defs = self.device_info(d).0;
+        self.shown_params().into_iter().map(|param| Row { param, group: defs[param].group, link: None }).collect()
+    }
+
+    /// The parameters that are shown: all of them, or those of the selected pad and of the kit, or
+    /// those of the selected tab and those without a tab.
     pub fn shown_params(&self) -> Vec<usize> {
+        if self.mods().is_some() {
+            return self.rows_shown().iter().map(|r| r.param).collect();
+        }
         let Some(d) = self.current() else { return vec![] };
         let n = self.device_info(d).0.len();
+        if let (Device::Synth(t), Some((_, tab))) = (d, self.tabs()) {
+            let info = self.song.tracks[t].patch.kind.info();
+            return (0..n).filter(|i| info.tab_of(info.params[*i].group).is_none_or(|k| k == tab)).collect();
+        }
         let (Device::Synth(t), Some(page)) = (d, self.pad_page()) else { return (0..n).collect() };
         let info = self.song.tracks[t].patch.kind.info();
         page.chain((0..n).filter(|i| info.pad_of(info.params[*i].group).is_none())).collect()
@@ -1324,6 +1424,16 @@ impl App {
 
     /// Moves the parameter cursor to the same parameter of the pad that is selected now.
     pub fn align_param(&mut self) {
+        if let Some((_, tab)) = self.tabs() {
+            self.tab = tab;
+        }
+        if let Some((_, m)) = self.mods() {
+            // The selected connection can have been removed by undo.
+            let shown = self.shown_params();
+            if !shown.contains(&self.param) {
+                self.param = shown.first().copied().unwrap_or(m.at(0, crate::modulation::SOURCE));
+            }
+        }
         let Some(page) = self.pad_page() else { return };
         if !page.contains(&self.param) && !self.shown_params().contains(&self.param) {
             self.param = page.start + self.param % page.len();
@@ -1331,6 +1441,9 @@ impl App {
     }
 
     fn step_pad(&mut self, d: i32) {
+        if let Some((tabs, now)) = self.tabs() {
+            return self.open_tab((now as i32 + d).rem_euclid(tabs.len() as i32) as usize);
+        }
         let Some(pads) = self.tr().filter(|_| self.on_track()).map(|t| t.patch.kind.info().pads) else { return };
         if pads.is_empty() {
             return;
@@ -1363,6 +1476,7 @@ impl App {
         let items = pads.into_iter().flat_map(|p| {
             info.presets.iter().enumerate().map(move |(i, kit)| Item {
                 label: format!("{} {}", p.name, kit.0),
+                group: "",
                 detail: String::new(),
                 pick: Pick::PadSound(i, p.pitch),
             })
@@ -1752,7 +1866,7 @@ impl App {
             _ if bus && b.section == "Track" => b.name.replace("track", "bus"),
             _ => b.name.into(),
         };
-        let items = items.map(|b| Item { label: label(b), detail: b.keys.join("  "), pick: Pick::Act(b.act) });
+        let items = items.map(|b| Item { label: label(b), group: "", detail: b.keys.join("  "), pick: Pick::Act(b.act) });
         self.list(title, items.collect(), 0);
     }
 
@@ -1782,7 +1896,10 @@ impl App {
             Device::Synth(_) if self.pad_page().is_some() => {
                 self.menu(name, &[Instrument, Presets, PadSound, Copy, Paste, Mutate, AddMidi, AddFx]);
             }
-            Device::Synth(_) => self.menu(name, &[Instrument, Presets, Mutate, AddMidi, AddFx]),
+            Device::Synth(_) if self.mods().is_some() => {
+                self.menu(name, &[Instrument, Presets, Modulate, SendTo, FindParam, Act::Shape, Mutate, AddMidi, AddFx]);
+            }
+            Device::Synth(_) => self.menu(name, &[Instrument, Presets, FindParam, Mutate, AddMidi, AddFx]),
             Device::Fx(c, k) if self.chain(c)[k].kind.info().keyed => {
                 self.menu(name, &[Instrument, Presets, KeyInput, Bypass, FxEarlier, FxLater, Mutate, AddFx, DelFx]);
             }
@@ -1802,13 +1919,17 @@ impl App {
         self.modal = Modal::Text { title: title.into(), text, ask, fresh: true };
     }
 
-    /// The items that match the query, best first, as indices.
+    /// The items that match the query, best first, as indices. Those of a group with a matching name
+    /// come after those with a matching name of their own.
     pub fn matches(items: &[Item], query: &str) -> Vec<usize> {
         let q = query.to_lowercase();
         let mut v: Vec<(i32, usize)> = items
             .iter()
             .enumerate()
-            .filter_map(|(i, it)| fuzzy(&it.label.to_lowercase(), &q).map(|s| (s, i)))
+            .filter_map(|(i, it)| {
+                let group = || it.group.to_lowercase().contains(&q).then_some(1000);
+                fuzzy(&it.label.to_lowercase(), &q).or_else(group).map(|s| (s, i))
+            })
             .collect();
         v.sort();
         v.into_iter().map(|x| x.1).collect()
@@ -1819,7 +1940,7 @@ impl App {
         if !self.dirty {
             return self.proceed(next);
         }
-        let item = |label: &str, pick| Item { label: label.into(), detail: String::new(), pick };
+        let item = |label: &str, pick| Item { label: label.into(), group: "", detail: String::new(), pick };
         self.list(
             "Unsaved changes",
             vec![
@@ -2006,6 +2127,8 @@ impl App {
                 let values = expanded(info.params, info.presets)[i][from].to_vec();
                 self.set_pad(&values);
             }
+            Pick::Connect(..) | Pick::Set(..) | Pick::Param(_) | Pick::Source(_) | Pick::ChangeSource | Pick::ScaleBy
+            | Pick::LinkCurve | Pick::Zero(_) | Pick::Disconnect | Pick::Shape(_) => self.pick_link(p),
             Pick::SwapFx(kind) => {
                 let Some(Device::Fx(c, k)) = self.current() else { return };
                 if self.chain(c)[k].kind == kind {
@@ -2143,6 +2266,10 @@ impl App {
                     log!(Song, "set", name = "swing", error = "not a number");
                     self.warn("Not a number")
                 }
+            },
+            Ask::Bend(r) => match text.trim_end_matches('%').trim().parse::<f32>() {
+                Ok(v) if v.is_finite() => self.set(r, v / 100.0),
+                _ => self.warn("Not a number"),
             },
             Ask::Value(r) => match self.def(r).parse(text) {
                 Some(v) => {
@@ -2302,6 +2429,7 @@ impl App {
             Act::Scale => {
                 let items = SCALES.iter().enumerate().map(|(i, s)| Item {
                     label: s.0.into(),
+                    group: "",
                     detail: s.1.iter().map(|d| NAMES[(d + self.song.root) as usize % 12]).collect::<Vec<_>>().join(" "),
                     pick: Pick::Scale(i as u8),
                 });
@@ -2310,13 +2438,14 @@ impl App {
             Act::Root => {
                 let items = NAMES.iter().enumerate().map(|(i, n)| Item {
                     label: n.to_string(),
+                    group: "",
                     detail: String::new(),
                     pick: Pick::Root(i as u8),
                 });
                 self.list("Key", items.collect(), self.song.root as usize);
             }
             Act::Meter => {
-                let items = (2..=7).map(|n| Item { label: format!("{n}/4"), detail: String::new(), pick: Pick::Beats(n) });
+                let items = (2..=7).map(|n| Item { label: format!("{n}/4"), group: "", detail: String::new(), pick: Pick::Beats(n) });
                 self.list("Beats per bar", items.collect(), (self.song.beats as usize).clamp(2, 7) - 2);
             }
             Act::Vibe => {
@@ -2333,12 +2462,13 @@ impl App {
                 let items = BINDS
                     .iter()
                     .filter(|b| b.act != Act::Palette && b.pane.is_none_or(|p| p == self.focus))
-                    .map(|b| Item { label: b.name.into(), detail: b.keys.join("  "), pick: Pick::Act(b.act) });
+                    .map(|b| Item { label: b.name.into(), group: "", detail: b.keys.join("  "), pick: Pick::Act(b.act) });
                 self.list("", items.collect(), 0);
             }
             Act::Theme => {
                 let items = THEMES.iter().enumerate().map(|(i, t)| Item {
                     label: t.name.into(),
+                    group: "",
                     detail: String::new(),
                     pick: Pick::Theme(i),
                 });
@@ -2395,13 +2525,13 @@ impl App {
             Act::Instrument if self.focus == Pane::Sound && matches!(self.current(), Some(Device::Fx(..))) => {
                 let Some(Device::Fx(c, k)) = self.current() else { return };
                 let kind = self.chain(c)[k].kind;
-                let sel = FxKind::ALL.iter().position(|k| *k == kind).unwrap_or(0);
+                let sel = place_in(FxKind::GROUPS, kind);
                 self.list("Effect", fx_items(Pick::SwapFx), sel);
             }
             Act::Instrument if self.focus == Pane::Sound && matches!(self.current(), Some(Device::Midi(..))) => {
                 let Some(Device::Midi(t, k)) = self.current() else { return };
                 let kind = self.song.tracks[t].midi[k].kind;
-                let sel = MidiKind::ALL.iter().position(|k| *k == kind).unwrap_or(0);
+                let sel = place_in(MidiKind::GROUPS, kind);
                 self.list("MIDI effect", midi_items(Pick::SwapMidi), sel);
             }
             Act::Realize => self.realize(),
@@ -2414,14 +2544,11 @@ impl App {
                     log!(Song, "change device", error = "no track");
                     return;
                 }
-                let items = Kind::ALL.iter().map(|k| Item {
-                    label: k.info().name.into(),
-                    detail: String::new(),
-                    pick: if a == Act::AddTrack { Pick::Add(*k) } else { Pick::Change(*k) },
-                });
+                let pick = if a == Act::AddTrack { Pick::Add } else { Pick::Change };
+                let items = grouped(Kind::GROUPS, |k| k.info().name, pick);
                 let now = self.tr().filter(|_| a == Act::Instrument).map(|t| t.patch.kind);
-                let sel = Kind::ALL.iter().position(|k| Some(*k) == now).unwrap_or(0);
-                self.list(if a == Act::AddTrack { "Add track" } else { "Instrument" }, items.collect(), sel);
+                let sel = now.map_or(0, |k| place_in(Kind::GROUPS, k));
+                self.list(if a == Act::AddTrack { "Add track" } else { "Instrument" }, items, sel);
             }
             Act::Presets => {
                 if self.focus != Pane::Sound {
@@ -2432,6 +2559,7 @@ impl App {
                 let sel = self.preset_of(d).unwrap_or(0);
                 let items = self.device_info(d).1.iter().enumerate().map(|(i, p)| Item {
                     label: p.0.into(),
+                    group: "",
                     detail: String::new(),
                     pick: Pick::Preset(i),
                 });
@@ -2443,7 +2571,7 @@ impl App {
                     return;
                 }
                 let set = if self.drums() { Idea::DRUMS } else { Idea::TONAL };
-                let items = set.iter().map(|i| Item { label: i.name().into(), detail: String::new(), pick: Pick::Idea(*i) });
+                let items = set.iter().map(|i| Item { label: i.name().into(), group: "", detail: String::new(), pick: Pick::Idea(*i) });
                 self.list("Idea", items.collect(), 0);
             }
             Act::Again => {
@@ -2868,6 +2996,12 @@ impl App {
             Act::PrevPad => self.step_pad(-1),
             Act::NextPad => self.step_pad(1),
             Act::PadSound => self.pad_sounds(),
+            Act::Modulate => self.modulate(),
+            Act::SendTo => self.send_to(),
+            Act::Zero => self.next_zero(),
+            Act::FindParam => self.find_param(),
+            Act::Shape => self.edit_shape(),
+            Act::DelFx | Act::Reset if sound && self.link_here().is_some() => self.disconnect(),
             Act::Copy => {
                 let (Some(page), Some(Device::Synth(t))) = (self.pad_page(), self.current()) else { return };
                 let patch = &self.song.tracks[t].patch;
@@ -2994,6 +3128,7 @@ impl App {
                     Act::MuchLess => self.set(r, d.nudge(v, -10.0, 100.0)),
                     Act::MuchMore => self.set(r, d.nudge(v, 10.0, 100.0)),
                     Act::Reset => self.set(r, d.def),
+                    Act::Enter if self.choices(r) => {}
                     Act::Enter => self.ask(d.name, d.show(v), Ask::Value(r)),
                     _ => {}
                 }
@@ -3023,16 +3158,23 @@ fn lookup_pane(a: Act, p: Pane) -> bool {
     BINDS.iter().any(|b| b.pane == Some(p) && b.act == a)
 }
 
-/// All MIDI effects, for a list.
-fn midi_items(pick: fn(MidiKind) -> Pick) -> Vec<Item> {
-    let item = |k: &MidiKind| Item { label: k.info().name.into(), detail: String::new(), pick: pick(*k) };
-    MidiKind::ALL.iter().map(item).collect()
+/// The devices of all groups, for a list.
+fn grouped<K: Copy>(groups: &[(&'static str, &[K])], name: fn(K) -> &'static str, pick: impl Fn(K) -> Pick) -> Vec<Item> {
+    let all = groups.iter().flat_map(|(group, kinds)| kinds.iter().map(move |k| (*group, *k)));
+    all.map(|(group, k)| Item { label: name(k).into(), group, detail: String::new(), pick: pick(k) }).collect()
 }
 
-/// All effects, for a list.
+/// The place of a device in that list.
+fn place_in<K: PartialEq>(groups: &[(&str, &[K])], kind: K) -> usize {
+    groups.iter().flat_map(|g| g.1).position(|k| *k == kind).unwrap_or(0)
+}
+
+fn midi_items(pick: fn(MidiKind) -> Pick) -> Vec<Item> {
+    grouped(MidiKind::GROUPS, |k| k.info().name, pick)
+}
+
 fn fx_items(pick: fn(FxKind) -> Pick) -> Vec<Item> {
-    let item = |k: &FxKind| Item { label: k.info().name.into(), detail: String::new(), pick: pick(*k) };
-    FxKind::ALL.iter().map(item).collect()
+    grouped(FxKind::GROUPS, |k| k.info().name, pick)
 }
 
 /// Subsequence match. A lower score is better.

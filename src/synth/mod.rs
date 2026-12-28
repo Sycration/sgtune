@@ -55,6 +55,8 @@ pub mod acid_bass;
 pub mod tonewheel_organ;
 pub mod string_machine;
 pub mod wavetable;
+pub mod wavetable_bank;
+pub mod filter_models;
 pub mod modal;
 pub mod formant;
 pub mod granular;
@@ -70,6 +72,7 @@ pub mod plucked_string;
 
 use crate::graph::Graph;
 use crate::live::Report;
+use crate::modulation::{Mods, Shape};
 use crate::params::{self, Defs};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -88,6 +91,10 @@ pub trait Synth: Send {
     /// changed, so it must be cheap and must not disturb sounding notes. With `jump` set, no
     /// audio has been rendered yet and smoothing should be skipped.
     fn set_params(&mut self, v: &[f32], jump: bool);
+
+    /// Receives the tempo before each block, for parts that follow it. Until the first call, as in
+    /// the pictures of the sound, 120 beats per minute are assumed.
+    fn set_tempo(&mut self, _bpm: f32) {}
 
     /// Starts a note at the first frame of the next `render` call.
     ///
@@ -123,6 +130,9 @@ pub struct Pad {
 /// [`ParamDef::id`](crate::params::ParamDef::id) (`"group.name"`, lower case, spaces as `_`).
 pub type Preset = (&'static str, &'static [(&'static str, f32)]);
 
+/// The name of a tab and its parameter groups.
+pub type Tab = (&'static str, &'static [&'static str]);
+
 /// The static description of an instrument.
 pub struct Info {
     /// Shown in the UI and written to song files, so it must never be changed after release.
@@ -138,6 +148,14 @@ pub struct Info {
     /// For drum-type instruments, the pads in roll order from low to high; otherwise empty.
     /// With pads, the piano roll has one row per pad, and scale handling is disabled.
     pub pads: &'static [Pad],
+    /// Parts of an instrument with many parameters, of which one is shown at a time, such as
+    /// operators; otherwise empty. Each has a name and a list of parameter groups. Groups that are
+    /// not in a tab are always shown.
+    pub tabs: &'static [Tab],
+    /// Connections from sources such as envelopes to the parameters, see [`crate::modulation`].
+    pub mods: Option<&'static Mods>,
+    /// Drawn curves, each on a tab.
+    pub shapes: &'static [Shape],
     /// The pitch at which the piano roll is centred and the patch graphs are drawn.
     pub home: u8,
     /// Drawings with handles, see [`crate::graph`]; can be empty.
@@ -151,6 +169,11 @@ impl Info {
     /// is named after a pad, such as "Kick Tone" for the pad "Kick".
     pub fn pad_of(&self, group: &str) -> Option<usize> {
         self.pads.iter().position(|p| group.strip_prefix(p.name).is_some_and(|g| g.starts_with(' ')))
+    }
+
+    /// The tab to which a parameter group belongs, by position.
+    pub fn tab_of(&self, group: &str) -> Option<usize> {
+        self.tabs.iter().position(|t| t.1.contains(&group))
     }
 
     /// The parameters of a pad, when the instrument has separate ones for each pad.
@@ -205,6 +228,14 @@ impl Kind {
         Kind::Granular,
         Kind::BlownPipe,
         Kind::LayeredDrumKit,
+    ];
+
+    /// All instruments by function, in the order of the menus. Each is in exactly one group.
+    pub const GROUPS: &[(&str, &[Kind])] = &[
+        ("Synthesizers", &[Kind::Subtractive, Kind::Fm4, Kind::PhaseDistortion, Kind::Wavetable, Kind::Granular, Kind::Chip, Kind::AcidBass]),
+        ("Keyboards", &[Kind::TonewheelOrgan, Kind::StringMachine]),
+        ("Acoustic & voice", &[Kind::PluckedString, Kind::Modal, Kind::BlownPipe, Kind::Formant]),
+        ("Drums", &[Kind::DrumKit, Kind::LayeredDrumKit]),
     ];
 
     pub fn info(self) -> &'static Info {
@@ -283,6 +314,12 @@ impl TryFrom<PatchFile> for Patch {
         if kind == Kind::DrumKit {
             drum_kit::upgrade(&mut f.params);
         }
+        if kind == Kind::Fm4 {
+            fm4::upgrade(&mut f.params);
+        }
+        if kind == Kind::Wavetable {
+            wavetable::upgrade(&mut f.params);
+        }
         Ok(Self { kind, values: params::from_map(kind.info().params, &f.params) })
     }
 }
@@ -329,6 +366,8 @@ pub struct Poly<V> {
     stack: [(u8, f32); 16],
     stacked: usize,
     pub mode: Mode,
+    /// The number of voices that are used, of those that exist.
+    pub limit: usize,
 }
 
 impl<V: Voice> Poly<V> {
@@ -340,6 +379,7 @@ impl<V: Voice> Poly<V> {
             stack: [(0, 0.0); 16],
             stacked: 0,
             mode: Mode::Poly,
+            limit: n,
         }
     }
 
@@ -365,7 +405,7 @@ impl<V: Voice> Poly<V> {
             self.begin(0, pitch, vel, legato);
             return;
         }
-        let i = (0..self.voices.len())
+        let i = (0..self.voices.len().min(self.limit.max(1)))
             .min_by_key(|&i| {
                 let s = &self.slots[i];
                 let rank = match () {
@@ -513,9 +553,25 @@ mod conformance {
     }
 
     #[test]
+    fn every_device_is_in_one_group() {
+        use crate::{fx::FxKind, midi::MidiKind};
+        fn check<K: PartialEq + std::fmt::Debug>(all: &[K], groups: &[(&str, &[K])]) {
+            for k in all {
+                assert_eq!(groups.iter().flat_map(|g| g.1).filter(|g| *g == k).count(), 1, "{k:?}");
+            }
+        }
+        check(&Kind::ALL, Kind::GROUPS);
+        check(&FxKind::ALL, FxKind::GROUPS);
+        check(&MidiKind::ALL, MidiKind::GROUPS);
+    }
+
+    #[test]
     fn tables_are_valid() {
         for k in kinds() {
             params::check_table(k.info().name, k.info().params, k.info().presets);
+            for g in k.info().tabs.iter().flat_map(|t| t.1) {
+                assert!(k.info().params.iter().any(|d| d.group == *g), "{}: no group {g}", k.info().name);
+            }
         }
     }
 

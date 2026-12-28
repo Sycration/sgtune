@@ -100,11 +100,14 @@ pub enum MidiKind { /* ... */ SparseOctave }
 
 impl MidiKind {
     pub const ALL: [MidiKind; 13] = [/* ... */ MidiKind::SparseOctave];
+    pub const GROUPS: &[(&str, &[MidiKind])] = &[/* ... */ ("Chords & pitch", &[/* ... */ MidiKind::SparseOctave])];
     pub fn info(self) -> &'static MidiInfo {
         match self { /* ... */ MidiKind::SparseOctave => &sparse_octave::INFO }
     }
 }
 ```
+
+`GROUPS` is the order of the menus, by function. Every device has to be in one group, which is tested.
 
 Parameter tables, curves, ids and presets are described in
 [Writing an instrument](INSTRUMENTS.md#2-write-the-file). Names follow the same rule: they state

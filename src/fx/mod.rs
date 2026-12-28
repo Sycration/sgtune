@@ -49,6 +49,7 @@ pub mod chorus;
 pub mod compressor;
 pub mod crusher;
 pub mod delay;
+pub mod detector;
 pub mod drive;
 pub mod eq;
 pub mod parametric_eq;
@@ -65,6 +66,7 @@ pub mod stereo_width;
 pub mod gate;
 pub mod sweep_filter;
 pub mod phaser;
+pub mod flanger;
 pub mod multiband;
 pub mod tape_echo;
 pub mod pitch_shifter;
@@ -172,6 +174,7 @@ pub enum FxKind {
     Gate,
     SweepFilter,
     Phaser,
+    Flanger,
     Multiband,
     TapeEcho,
     PitchShifter,
@@ -182,7 +185,7 @@ pub enum FxKind {
 }
 
 impl FxKind {
-    pub const ALL: [FxKind; 23] = [
+    pub const ALL: [FxKind; 24] = [
         FxKind::Eq,
         FxKind::ParametricEq,
         FxKind::Compressor,
@@ -199,6 +202,7 @@ impl FxKind {
         FxKind::Gate,
         FxKind::SweepFilter,
         FxKind::Phaser,
+        FxKind::Flanger,
         FxKind::Multiband,
         FxKind::TapeEcho,
         FxKind::PitchShifter,
@@ -206,6 +210,19 @@ impl FxKind {
         FxKind::RoomReverb,
         FxKind::Scope,
         FxKind::Spectrum,
+    ];
+
+    /// All effects by function, in the order of the menus. Each is in exactly one group.
+    pub const GROUPS: &[(&str, &[FxKind])] = &[
+        ("Dynamics", &[FxKind::Compressor, FxKind::Multiband, FxKind::PeakLimiter, FxKind::Gate]),
+        ("EQ & filter", &[FxKind::Eq, FxKind::ParametricEq, FxKind::SweepFilter]),
+        ("Distortion", &[FxKind::Drive, FxKind::Crusher]),
+        ("Modulation", &[FxKind::Chorus, FxKind::Flanger, FxKind::Phaser, FxKind::Tremolo, FxKind::RingMod]),
+        ("Delay", &[FxKind::Delay, FxKind::TapeEcho]),
+        ("Reverb", &[FxKind::Reverb, FxKind::RoomReverb, FxKind::Shimmer]),
+        ("Pitch & voice", &[FxKind::PitchShifter, FxKind::Vocoder]),
+        ("Stereo", &[FxKind::StereoWidth]),
+        ("Analysis", &[FxKind::Scope, FxKind::Spectrum]),
     ];
 
     pub fn info(self) -> &'static FxInfo {
@@ -226,6 +243,7 @@ impl FxKind {
             FxKind::Gate => &gate::INFO,
             FxKind::SweepFilter => &sweep_filter::INFO,
             FxKind::Phaser => &phaser::INFO,
+            FxKind::Flanger => &flanger::INFO,
             FxKind::Multiband => &multiband::INFO,
             FxKind::TapeEcho => &tape_echo::INFO,
             FxKind::PitchShifter => &pitch_shifter::INFO,

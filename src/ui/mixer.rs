@@ -152,7 +152,7 @@ fn master(app: &mut App, ui: &mut Ui, r: Rect) {
     let g = app.audio.link.shared.reduction();
     let red = (-20.0 * g.max(0.01).log10() / 12.0).clamp(0.0, 1.0);
     ui.rail(rect(x + 9, r.y, w - 9, 1), 1.0 - red, 1.0, t.rec, t.raised);
-    slider(app, ui, rect(x, r.y + 1, w, 1), Ref::Master(0), color, 9);
+    slider(app, ui, rect(x, r.y + 1, w, 1), Ref::Master(0), None, color, 9);
     // The master chain. A click opens the device in the sound pane.
     let mut y = r.y + 3;
     let devices = app.chain(Chain::Master).iter().map(|s| (s.kind.info().name, s.on));

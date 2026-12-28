@@ -5,7 +5,7 @@ use crate::graph::{View, solve};
 use crate::app::{App, Chain, Device, Drag, HandleAt, Hit, Modal, Place, Ref};
 use crate::browse::{Job, Out};
 use crate::music::{MAX_TICK, PPQ};
-use crate::ui::{self, overlay};
+use crate::ui::{self, overlay, shape};
 use ratatui::crossterm::event::{
     KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
@@ -94,6 +94,9 @@ pub fn key(app: &mut App, k: KeyEvent) {
         }
     }
     let name = key_name(&k);
+    if app.point.is_some() && app.focus == Pane::Sound && app.shape_key(&name) {
+        return;
+    }
     if app.keys && name == "esc" {
         return app.act(Act::Keys);
     }
@@ -328,7 +331,7 @@ fn down(app: &mut App, h: Hit, b: MouseButton, x: u16, y: u16, mods: KeyModifier
         Hit::Pane(p) => Some(p),
         Hit::SongRuler | Hit::SongLane => Some(Pane::Song),
         Hit::RollRuler | Hit::RollKeys | Hit::RollGrid | Hit::RollVel => Some(Pane::Roll),
-        Hit::Param(Ref::Patch(..) | Ref::Fx(..) | Ref::Midi(..), ..) | Hit::Pad(_) | Hit::Meters | Hit::Graph(_) | Hit::Device(_) | Hit::Open(..) => Some(Pane::Sound),
+        Hit::Param(Ref::Patch(..) | Ref::Fx(..) | Ref::Midi(..), ..) | Hit::Pad(_) | Hit::Tab(_) | Hit::Source(_) | Hit::Zero(..) | Hit::Shape(_) | Hit::Meters | Hit::Graph(_) | Hit::Device(_) | Hit::Open(..) => Some(Pane::Sound),
         Hit::Act(Act::PrevPreset | Act::NextPreset | Act::Presets | Act::AddFx | Act::AddMidi | Act::KeyInput | Act::Menu) => Some(Pane::Sound),
         Hit::Cell(..) => Some(Pane::Route),
         Hit::Param(Ref::Send(..), ..) if app.lower == Pane::Route => Some(Pane::Route),
@@ -414,16 +417,34 @@ fn down(app: &mut App, h: Hit, b: MouseButton, x: u16, y: u16, mods: KeyModifier
         }
         Hit::Param(r, rect, vertical) => {
             app.point_at(r);
+            if app.link_here().is_some() && (double || !left) {
+                return app.link_menu();
+            }
             if double || !left {
                 let d = app.def(r).def;
                 app.set(r, d);
                 return;
             }
             app.drag = Drag::Param { r, from: app.def(r).norm(app.get(r)), at: (x, y), rect, vertical };
-            if app.def(r).stepped() && x >= rect.x && x < rect.right() {
+            if app.def(r).stepped() && !long(app, r, rect) && x >= rect.x && x < rect.right() {
                 drag(app, x, y, mods);
             }
         }
+        Hit::Tab(i) => app.open_tab(i),
+        Hit::Source(source) if left => app.drag = Drag::Source { source, moved: false },
+        Hit::Source(i) => {
+            app.open_source(i);
+            app.act(Act::SendTo);
+        }
+        Hit::Zero(amount, place) => {
+            app.param = amount;
+            match place {
+                _ if !left => app.link_menu(),
+                Some(z) => app.set_zero(z),
+                None => app.act(Act::Zero),
+            }
+        }
+        Hit::Shape(a) => shape_down(app, a, x, y, left),
         Hit::Pad(p) => {
             app.roll.pitch = p;
             if left {
@@ -628,7 +649,7 @@ fn drag(app: &mut App, x: u16, y: u16, mods: KeyModifiers) {
                 let start = ui::fader_pos(def.denorm(*from));
                 let v = start + (at.1 as f32 - y as f32) / rect.height.max(1) as f32;
                 app.set(*r, ui::fader_value(v));
-            } else if def.stepped() {
+            } else if def.stepped() && !long(app, *r, *rect) {
                 let i = (x.saturating_sub(rect.x)) as f32 / (rect.width as f32 / (def.max - def.min + 1.0)).max(1.0);
                 app.set(*r, def.min + i.floor());
             } else {
@@ -637,6 +658,38 @@ fn drag(app: &mut App, x: u16, y: u16, mods: KeyModifiers) {
                 let v = *from + (x as f32 - at.0 as f32) / rect.width.max(1) as f32 * fine
                     + (at.1 as f32 - y as f32) * 0.01;
                 app.set(*r, def.denorm(v));
+            }
+        }
+        Drag::Source { source, moved } => {
+            let hit = app.hits.iter().rev().find(|(r, _)| r.contains((x, y).into())).map(|h| h.1);
+            *moved |= hit != Some(Hit::Source(*source));
+            // Another page is opened when the pointer is on its tab.
+            if let (Some(Hit::Tab(i)), Some((_, now))) = (hit, app.tabs())
+                && i != now
+            {
+                app.open_tab(i);
+            }
+        }
+        Drag::Point { i, area } => {
+            if let Some(mut p) = app.points() {
+                let (px, py) = shape::place(*area, x, y);
+                p.p[*i][1] = py;
+                p.shift(*i, on_grid(app, px, mods));
+                app.set_points(p, "drag");
+            }
+        }
+        Drag::Bend { i, from, y: start } => {
+            if let Some(mut p) = app.points() {
+                // The middle of the part is always moved in the direction of the pointer.
+                let up = if p.p[*i + 1][1] >= p.p[*i][1] { 1.0 } else { -1.0 };
+                p.p[*i][2] = (*from + (*start as f32 - y as f32) * 0.08 * up).clamp(-1.0, 1.0);
+                app.set_points(p, "drag");
+            }
+        }
+        Drag::Steps { last, area, moved } => {
+            if *moved || (x, y) != *last {
+                steps(app, *area, *last, (x, y), !*moved);
+                (*last, *moved) = ((x, y), true);
             }
         }
         Drag::Cell { send: (r, from), at, moved } => {
@@ -726,6 +779,79 @@ fn drag(app: &mut App, x: u16, y: u16, mods: KeyModifiers) {
     app.drag = d;
 }
 
+/// Whether a parameter has more choices than there are cells on its rail. It is then changed relative to the
+/// press, and a click opens a list.
+fn long(app: &App, r: Ref, rail: Rect) -> bool {
+    let d = app.def(r);
+    matches!(d.curve, crate::params::Curve::Choice(items) if items.len() > rail.width as usize)
+}
+
+/// The place on the grid of the drawn curve that is closest to `x`. With alt or ctrl, it is not changed.
+fn on_grid(app: &App, x: f32, mods: KeyModifiers) -> f32 {
+    let grid = app.shape_grid();
+    if mods.intersects(KeyModifiers::ALT | KeyModifiers::CONTROL) { x } else { (x * grid).round() / grid }
+}
+
+/// A press in the editor of a drawn curve.
+fn shape_down(app: &mut App, area: Rect, x: u16, y: u16, left: bool) {
+    let Some(mut p) = app.points() else { return };
+    let near = |c: (u16, u16)| c.0.abs_diff(x) <= 1 && c.1 == y;
+    let far = |c: (u16, u16)| c.0.abs_diff(x);
+    let at = |i: &usize| shape::cell(area, p.p[*i][0], p.p[*i][1]);
+    let point = (0..p.n).filter(|i| near(at(i))).min_by_key(|i| far(at(i)));
+    if let Some(i) = point {
+        app.point = Some(i);
+        if left {
+            app.drag = Drag::Point { i, area };
+        } else {
+            p.remove(i);
+            app.point = Some(i.saturating_sub(1));
+            app.set_points(p, "");
+        }
+        return;
+    }
+    if !left {
+        app.drag = Drag::Steps { last: (x, y), area, moved: false };
+        return;
+    }
+    let bend = shape::bends(&p).find(|(_, bx, by)| near(shape::cell(area, *bx, *by))).map(|b| b.0);
+    if let Some(i) = bend {
+        app.point = Some(i);
+        app.drag = Drag::Bend { i, from: p.p[i][2], y };
+        return;
+    }
+    let (px, py) = shape::place(area, x, y);
+    match p.split(px) {
+        Some(i) => {
+            p.p[i][1] = py;
+            app.point = Some(i);
+            app.set_points(p, "drag");
+            app.drag = Drag::Point { i, area };
+        }
+        None => app.warn(format!("{} points at most", crate::modulation::POINTS)),
+    }
+}
+
+/// Draws level steps, one for each column of the grid between two cells.
+fn steps(app: &mut App, area: Rect, from: (u16, u16), to: (u16, u16), first: bool) {
+    let Some(mut p) = app.points() else { return };
+    let grid = app.shape_grid();
+    let column = |x: u16| (shape::place(area, x, 0).0 * grid).min(grid - 1.0).floor() as i32;
+    let y = shape::place(area, 0, to.1).1;
+    let (a, b) = (column(from.0), column(to.0));
+    let mut fits = true;
+    for k in a.min(b)..=a.max(b) {
+        // The column of the last cell was already drawn at the height of that cell.
+        if k != a || a == b || first {
+            fits &= p.level(k as f32 / grid, (k + 1) as f32 / grid, y);
+        }
+    }
+    app.set_points(p, "drag");
+    if !fits {
+        app.warn(format!("{} points at most", crate::modulation::POINTS));
+    }
+}
+
 fn up(app: &mut App) {
     log_drag(app);
     match std::mem::replace(&mut app.drag, Drag::None) {
@@ -734,6 +860,18 @@ fn up(app: &mut App) {
         Drag::Handle { .. } | Drag::Param { r: Ref::Patch(..), .. } if app.drums() && !app.playing() => {
             app.audition();
         }
+        Drag::Param { r, from, rect, vertical: false, .. } if long(app, r, rect) && app.def(r).norm(app.get(r)) == from => {
+            app.choices(r);
+        }
+        Drag::Source { source, moved: false } => app.open_source(source),
+        Drag::Source { source, .. } => {
+            let at = app.hover.unwrap_or_default();
+            let hit = app.hits.iter().rev().find(|(r, _)| r.contains(at.into())).map(|h| h.1);
+            if let Some(Hit::Param(Ref::Patch(_, i), ..)) = hit {
+                app.connect(source, i);
+            }
+        }
+        Drag::Steps { moved: false, .. } => app.shapes_menu(),
         Drag::Cell { moved: false, .. } => app.toggle_cell(),
         Drag::LoopRange { from, moved: false } => {
             let bar = app.song.bar();
@@ -832,6 +970,7 @@ mod tests {
     use crate::app::{Cell, Col};
     use crate::midi::{MidiKind, MidiSlot};
     use crate::music::{Clip, Note, Song};
+    use crate::synth::Kind;
     use crate::{audio, ui};
     use ratatui::buffer::Buffer;
     use ratatui::crossterm::event::{KeyEventState, MouseEventKind::*};
@@ -1285,6 +1424,7 @@ mod tests {
         }
         code(&mut a, KeyCode::Enter);
         press(&mut a, "a");
+        press(&mut a, "3-band eq");
         code(&mut a, KeyCode::Enter);
         assert_eq!(kinds(&a), [FxKind::Reverb, FxKind::Eq]);
         send(&mut a, KeyCode::Left, KeyModifiers::ALT, KeyEventKind::Press);
@@ -1710,6 +1850,47 @@ mod tests {
     }
 
     #[test]
+    fn devices_are_listed_by_function() {
+        use crate::fx::FxKind;
+        let mut a = app(Song::starter());
+        a.act(Act::Goto(Pane::Sound));
+        a.act(Act::AddFx);
+        let rows = |b: &Buffer| -> Vec<String> {
+            let line = |y| (40..100).map(|x| b[(x, y)].symbol()).collect::<String>().trim().to_string();
+            (0..b.area.height).map(line).collect()
+        };
+        let b = rows(&draw(&mut a, 140, 44));
+        let at = |name: &str| b.iter().position(|l| l.contains(name)).unwrap_or_else(|| panic!("{name}: {b:#?}"));
+        assert!(at("Dynamics") < at("3-Band Compressor") && at("3-Band Compressor") < at("EQ & filter"));
+        assert_eq!(at("Spectrum Analyzer") - at("Dynamics"), FxKind::ALL.len() + FxKind::GROUPS.len() - 1);
+        // Headings are passed over by the cursor and cannot be clicked.
+        (0..4).for_each(|_| code(&mut a, KeyCode::Down));
+        draw(&mut a, 140, 44);
+        let r = spot(&a, |h| *h == Hit::Item(4));
+        assert_eq!(r.y as usize, at("3-Band EQ"));
+        at_head(&mut a, r);
+        // The selected item is visible in a small window.
+        (4..FxKind::ALL.len() - 1).for_each(|_| code(&mut a, KeyCode::Down));
+        assert!(rows(&draw(&mut a, 140, 16)).iter().any(|l| l.contains("Spectrum Analyzer")));
+        // The name of a group finds its members.
+        press(&mut a, "dynamics");
+        let Modal::List { items, query, .. } = &a.modal else { panic!() };
+        let found: Vec<&str> = App::matches(items, query).iter().map(|i| &*items[*i].label).collect();
+        assert_eq!(found, ["Stereo Compressor", "3-Band Compressor", "Peak Limiter", "Noise Gate"]);
+        // The present device is selected when it is swapped.
+        code(&mut a, KeyCode::Enter);
+        a.act(Act::Instrument);
+        assert!(matches!(&a.modal, Modal::List { items, sel, .. } if items[*sel].label == "Stereo Compressor"));
+    }
+
+    /// A click on the heading above an item leaves the list open.
+    fn at_head(a: &mut App, item: Rect) {
+        at(a, Down(L), item.x + 3, item.y - 1);
+        at(a, Up(L), item.x + 3, item.y - 1);
+        assert!(matches!(a.modal, Modal::List { .. }));
+    }
+
+    #[test]
     fn drum_pads_are_edited_one_at_a_time() {
         let mut a = app(Song::starter());
         a.act(Act::Goto(Pane::Sound));
@@ -1766,6 +1947,37 @@ mod tests {
     }
 
     /// All handles of all devices are dragged by a few cells.
+    #[test]
+    fn operators_are_shown_one_at_a_time() {
+        use crate::synth::{Kind, Patch};
+        let mut a = app(Song::starter());
+        (a.place, a.track) = (Place::Track, 0);
+        a.act(Act::Goto(Pane::Sound));
+        a.song.tracks[0].patch = Patch::preset(Kind::Fm4, 0).1;
+        a.open_device(0);
+        draw(&mut a, 140, 44);
+        let id = |a: &App| Kind::Fm4.info().params[a.param].id();
+        let shown = |a: &App, group: &str| a.shown_params().iter().any(|i| Kind::Fm4.info().params[*i].group == group);
+        a.param = Kind::Fm4.info().params.iter().position(|d| d.id() == "op_a_env.decay").unwrap();
+        assert!(shown(&a, "Op A") && shown(&a, "Filter") && !shown(&a, "Op B") && !shown(&a, "LFO 1"));
+        // By key, the cursor stays on the same parameter.
+        a.act(Act::NextPad);
+        assert_eq!(id(&a), "op_b_env.decay");
+        assert!(shown(&a, "Op B") && !shown(&a, "Op A"));
+        a.act(Act::PrevPad);
+        a.act(Act::PrevPad);
+        assert!(shown(&a, "LFO 1") && shown(&a, "Mod 4") && !shown(&a, "Op A env"));
+        // By mouse, and with a parameter that is always shown.
+        a.param = Kind::Fm4.info().params.iter().position(|d| d.id() == "filter.cutoff").unwrap();
+        draw(&mut a, 140, 44);
+        let r = spot(&a, |h| matches!(h, Hit::Tab(2)));
+        at(&mut a, Down(L), r.x + 1, r.y);
+        at(&mut a, Up(L), r.x + 1, r.y);
+        assert!(id(&a) == "filter.cutoff" && shown(&a, "Op C") && !shown(&a, "LFO 1"));
+        draw(&mut a, 140, 44);
+        assert!(shown(&a, "Op C") && !a.handles.is_empty());
+    }
+
     #[test]
     fn handles_follow_the_pointer() {
         use crate::fx::{FxKind, Slot};
@@ -1934,5 +2146,295 @@ mod tests {
                 assert!(t.clips.windows(2).all(|w| w[0].end() <= w[1].start), "clips overlap");
             }
         }
+    }
+
+    /// The sound pane over the whole window, with the wavetable synth and a preset.
+    fn wavetable(preset: &str) -> App {
+        let mut a = app(Song::starter());
+        let info = Kind::Wavetable.info();
+        let i = info.presets.iter().position(|p| p.0 == preset).unwrap();
+        a.song.tracks[0].patch = crate::synth::Patch::preset(Kind::Wavetable, i).1;
+        a.track = 0;
+        press(&mut a, "3z");
+        a
+    }
+    fn id(a: &App) -> String {
+        Kind::Wavetable.info().params[a.param].id()
+    }
+    fn select(a: &mut App, id: &str) {
+        press(a, "f");
+        let d = Kind::Wavetable.info().params.iter().find(|d| d.id() == id).unwrap();
+        press(a, &format!("{} {}", d.group, d.name));
+        code(a, KeyCode::Enter);
+        assert_eq!(self::id(a), id);
+    }
+    /// The middle of a target of the mouse.
+    fn middle(a: &App, want: impl Fn(&Hit) -> bool) -> (u16, u16) {
+        let r = spot(a, want);
+        (r.x + r.width / 2, r.y + r.height / 2)
+    }
+    fn link_names(a: &App) -> Vec<(&'static str, String)> {
+        let (_, m) = a.mods().unwrap();
+        a.links().iter().map(|l| (m.sources[l.source].name, Kind::Wavetable.info().params[l.param].id())).collect()
+    }
+
+    #[test]
+    fn connections_are_made_with_keys() {
+        let mut a = wavetable("Plain Saw");
+        select(&mut a, "filter.cutoff");
+        press(&mut a, "M");
+        press(&mut a, "LFO 3");
+        code(&mut a, KeyCode::Enter);
+        assert_eq!(link_names(&a), [("LFO 3", "filter.cutoff".to_string())]);
+        // The amount is the selected row, below the parameter.
+        let shown = a.shown_params();
+        let at = shown.iter().position(|p| *p == a.param).unwrap();
+        assert_eq!(Kind::Wavetable.info().params[shown[at - 1]].id(), "filter.cutoff");
+        assert_eq!(a.get(a.focused().unwrap()), 0.25);
+        code(&mut a, KeyCode::Right);
+        assert!((a.get(a.focused().unwrap()) - 0.27).abs() < 1e-5);
+        // The same connection is not made twice.
+        select(&mut a, "filter.cutoff");
+        press(&mut a, "M");
+        press(&mut a, "LFO 3");
+        code(&mut a, KeyCode::Enter);
+        assert_eq!((a.links().len(), a.param), (1, shown[at]));
+
+        // An LFO goes both ways at first, which is changed in the menu of the connection.
+        assert!(a.links()[0].both_ways);
+        press(&mut a, "M");
+        code(&mut a, KeyCode::Enter);
+        assert!(!a.links()[0].both_ways);
+        press(&mut a, "M");
+        press(&mut a, "Scale");
+        code(&mut a, KeyCode::Enter);
+        press(&mut a, "Macro 2");
+        code(&mut a, KeyCode::Enter);
+        assert_eq!(a.mods().unwrap().1.sources[a.links()[0].scale].name, "Macro 2");
+        press(&mut a, "M");
+        press(&mut a, "Curve");
+        code(&mut a, KeyCode::Enter);
+        press(&mut a, "-40");
+        code(&mut a, KeyCode::Enter);
+        let (t, m) = a.mods().unwrap();
+        assert!((a.song.tracks[t].patch.values[m.at(0, crate::modulation::CURVE)] + 0.4).abs() < 1e-6);
+        press(&mut a, "M");
+        press(&mut a, "Change source");
+        code(&mut a, KeyCode::Enter);
+        press(&mut a, "Env 2");
+        code(&mut a, KeyCode::Enter);
+        assert_eq!(link_names(&a), [("Env 2", "filter.cutoff".to_string())]);
+
+        // On the page of the source, it can be sent to a parameter, and all of its connections are shown.
+        press(&mut a, "M");
+        press(&mut a, "Go to Env 2");
+        code(&mut a, KeyCode::Enter);
+        assert_eq!(id(&a), "env_2.attack");
+        press(&mut a, ">");
+        press(&mut a, "Osc B Pan");
+        code(&mut a, KeyCode::Enter);
+        assert_eq!(link_names(&a), [("Env 2", "filter.cutoff".to_string()), ("Env 2", "osc_b.pan".to_string())]);
+        assert_eq!(a.rows_shown().iter().filter(|r| r.link.is_some()).count(), 2);
+
+        // Removed, and restored by undo.
+        press(&mut a, "x");
+        assert_eq!(a.links().len(), 1);
+        code(&mut a, KeyCode::Down);
+        code(&mut a, KeyCode::Backspace);
+        assert_eq!(a.links().len(), 0);
+        press(&mut a, "uu");
+        assert_eq!(a.links().len(), 2);
+        // After redo, the selected row can be gone.
+        press(&mut a, "UU");
+        assert!(a.links().is_empty() && a.shown_params().contains(&a.param));
+        // A choice cannot be modulated.
+        select(&mut a, "filter.type");
+        press(&mut a, "M");
+        assert!(matches!(a.modal, Modal::None));
+    }
+
+    #[test]
+    fn an_end_of_the_range_is_put_at_the_value() {
+        use crate::app::Zero;
+        let mut a = wavetable("Plain Saw");
+        select(&mut a, "filter.cutoff");
+        press(&mut a, "M");
+        press(&mut a, "LFO 3");
+        code(&mut a, KeyCode::Enter);
+        let (_, m) = a.mods().unwrap();
+        let amount = a.param;
+        let state = |a: &App| (a.zero(&a.links()[0]), a.song.tracks[0].patch.values[m.at(0, crate::modulation::AMOUNT)]);
+        assert_eq!(state(&a), (Zero::Middle, 0.25));
+        // The switch on the row, with one click for each place.
+        for (z, v) in [(Zero::Bottom, 0.25), (Zero::Top, -0.25), (Zero::Middle, -0.25), (Zero::Bottom, 0.25)] {
+            let to = middle(&a, |h| *h == Hit::Zero(amount, Some(z)));
+            at(&mut a, Down(L), to.0, to.1);
+            at(&mut a, Up(L), to.0, to.1);
+            assert_eq!(state(&a), (z, v));
+        }
+        // The key goes through all of them, also from the row of the parameter.
+        press(&mut a, "v");
+        assert_eq!(state(&a), (Zero::Middle, 0.25));
+        select(&mut a, "filter.cutoff");
+        press(&mut a, "v");
+        assert_eq!((state(&a), id(&a).as_str()), ((Zero::Top, -0.25), "filter.cutoff"));
+        press(&mut a, "u");
+        assert_eq!(state(&a), (Zero::Middle, 0.25));
+    }
+
+    #[test]
+    fn a_source_is_dragged_onto_a_parameter() {
+        let mut a = wavetable("Plain Saw");
+        let param = |s: &str| Kind::Wavetable.info().params.iter().position(|d| d.id() == s).unwrap();
+        let source = |a: &App, name: &str| a.mods().unwrap().1.sources.iter().position(|s| s.name == name).unwrap();
+        let lfo = source(&a, "LFO 1");
+        let from = middle(&a, |h| *h == Hit::Source(lfo));
+        let on = |i: usize| move |h: &Hit| matches!(h, Hit::Param(Ref::Patch(_, k), ..) if *k == i);
+        let to = middle(&a, on(param("osc_a.position")));
+        pull(&mut a, L, KeyModifiers::NONE, &[from, (from.0, from.1 + 2), to]);
+        assert_eq!(link_names(&a), [("LFO 1", "osc_a.position".to_string())]);
+        // Another page is opened by moving over its tab.
+        let tab = a.tabs().unwrap().0.iter().position(|t| t.0 == "Filter").unwrap();
+        let over = middle(&a, |h| *h == Hit::Tab(tab));
+        at(&mut a, Down(L), from.0, from.1);
+        at(&mut a, Drag(L), over.0, over.1);
+        assert_eq!(a.tabs().unwrap().1, tab);
+        let to = middle(&a, on(param("filter.cutoff")));
+        at(&mut a, Drag(L), to.0, to.1);
+        at(&mut a, Up(L), to.0, to.1);
+        assert_eq!(link_names(&a)[1], ("LFO 1", "filter.cutoff".to_string()));
+        // Nothing is made on a parameter that cannot be modulated, or on no parameter.
+        let to = middle(&a, on(param("filter.type")));
+        pull(&mut a, L, KeyModifiers::NONE, &[from, to]);
+        pull(&mut a, L, KeyModifiers::NONE, &[from, (100, 40)]);
+        assert_eq!(a.links().len(), 2);
+        // The page of the source is opened by a click, and the menu of a connection by a right click.
+        at(&mut a, Down(L), from.0, from.1);
+        at(&mut a, Up(L), from.0, from.1);
+        assert_eq!(id(&a), "lfo_1.mode");
+        let amount = a.rows_shown().iter().find(|r| r.link.is_some()).unwrap().param;
+        let to = middle(&a, on(amount));
+        at(&mut a, Down(MouseButton::Right), to.0, to.1);
+        assert!(matches!(a.modal, Modal::List { .. }));
+    }
+
+    #[test]
+    fn every_page_of_the_synth_can_be_used() {
+        let mut a = wavetable("Slow Chaos");
+        let n = a.tabs().unwrap().0.len();
+        for (w, h) in [(140, 44), (80, 24), (50, 12)] {
+            for i in 0..n {
+                a.open_tab(i);
+                draw(&mut a, w, h);
+                assert_eq!(a.tabs().unwrap().1, i);
+                assert!(a.rows_shown().is_empty() || a.shown_params().contains(&a.param));
+                // Nothing that is not shown is changed.
+                if a.rows_shown().is_empty() {
+                    let before = a.song.tracks[0].patch.values.clone();
+                    press(&mut a, "=-");
+                    code(&mut a, KeyCode::Backspace);
+                    code(&mut a, KeyCode::Down);
+                    assert!(a.song.tracks[0].patch.values == before);
+                }
+            }
+        }
+        // Every parameter except those of connections and curves is on a page.
+        let info = Kind::Wavetable.info();
+        let mut seen: Vec<usize> = (0..n).flat_map(|i| { a.open_tab(i); a.shown_params() }).collect();
+        seen.sort();
+        seen.dedup();
+        for (i, d) in info.params.iter().enumerate() {
+            let hidden = d.unit == crate::params::Unit::Data || info.mods.unwrap().slot_of(i).is_some();
+            assert!(hidden || seen.contains(&i), "{}", d.id());
+        }
+    }
+
+    #[test]
+    fn a_curve_is_drawn_with_keys() {
+        let mut a = wavetable("Plain Saw");
+        select(&mut a, "lfo_2.rate");
+        press(&mut a, "E");
+        assert_eq!(a.points().unwrap().n, 3);
+        // The second point, up and to the next line of the grid.
+        code(&mut a, KeyCode::Right);
+        code(&mut a, KeyCode::Down);
+        send(&mut a, KeyCode::Right, KeyModifiers::SHIFT, KeyEventKind::Press);
+        let p = a.points().unwrap();
+        assert!((p.p[1][0] - 0.625).abs() < 1e-5 && (p.p[1][1] - 0.98).abs() < 1e-5, "{:?}", p.list());
+        press(&mut a, "..");
+        assert!((a.points().unwrap().p[1][2] - 0.1).abs() < 1e-5);
+        // A new point does not change the course, and is selected.
+        let before = a.points().unwrap();
+        code(&mut a, KeyCode::Enter);
+        let after = a.points().unwrap();
+        assert_eq!((after.n, a.point), (4, Some(2)));
+        assert!((0..=200).all(|i| (before.at(i as f32 / 200.0) - after.at(i as f32 / 200.0)).abs() < 1e-3));
+        press(&mut a, "x");
+        assert_eq!(a.points().unwrap().n, 3);
+        press(&mut a, "]");
+        assert_eq!(a.shape_grid(), 12.0);
+        press(&mut a, "p");
+        press(&mut a, "Square");
+        code(&mut a, KeyCode::Enter);
+        assert_eq!(a.points().unwrap().n, 4);
+        // The parameters are not changed until the end, and the other keys keep their meaning.
+        press(&mut a, "u");
+        assert_eq!(a.points().unwrap().n, 3);
+        code(&mut a, KeyCode::Esc);
+        assert_eq!(a.point, None);
+        let r = a.focused().unwrap();
+        let v = a.get(r);
+        code(&mut a, KeyCode::Right);
+        assert!(a.get(r) > v);
+    }
+
+    #[test]
+    fn a_curve_is_drawn_with_the_mouse() {
+        let mut a = wavetable("Plain Saw");
+        select(&mut a, "lfo_1.rate");
+        let area = spot(&a, |h| matches!(h, Hit::Shape(_)));
+        let on = |x: f32, y: f32| shape::cell(area, x, y);
+        // A new point is on the grid while it is dragged.
+        pull(&mut a, L, KeyModifiers::NONE, &[on(0.2, 0.8), on(0.26, 1.0)]);
+        let p = a.points().unwrap();
+        assert!(p.n == 4 && p.p[1][0] == 0.25 && p.p[1][1] == 1.0, "{:?}", p.list());
+        pull(&mut a, L, KeyModifiers::ALT, &[on(0.25, 1.0), on(0.31, 0.0)]);
+        let p = a.points().unwrap();
+        assert!((p.p[1][0] - 0.31).abs() < 0.01 && p.p[1][1] == 0.0, "{:?}", p.list());
+        // One undo step for each drag.
+        press(&mut a, "u");
+        assert_eq!(a.points().unwrap().p[1][1], 1.0);
+        pull(&mut a, MouseButton::Right, KeyModifiers::NONE, &[on(0.25, 1.0)]);
+        assert_eq!(a.points().unwrap().n, 3);
+        // The bend of the first part.
+        let (_, x, y) = shape::bends(&a.points().unwrap()).next().unwrap();
+        let c = on(x, y);
+        pull(&mut a, L, KeyModifiers::NONE, &[c, (c.0, c.1 - 3)]);
+        assert!(a.points().unwrap().p[0][2] > 0.2);
+        // Steps are drawn with the right button, one for each column.
+        let across: Vec<_> = (0..=40).map(|i| on(i as f32 / 40.0, if i < 20 { 1.0 } else { 0.0 })).collect();
+        pull(&mut a, MouseButton::Right, KeyModifiers::NONE, &across);
+        let p = a.points().unwrap();
+        assert!(p.at(0.1) == 1.0 && p.at(0.4) == 1.0 && p.at(0.6) == 0.0 && p.at(0.99) == 0.0 && p.n <= 6, "{:?}", p.list());
+        // The standard shapes are chosen from a list.
+        pull(&mut a, MouseButton::Right, KeyModifiers::NONE, &[on(0.8, 0.5)]);
+        assert!(matches!(a.modal, Modal::List { .. }));
+    }
+
+    #[test]
+    fn long_lists_are_opened() {
+        let mut a = wavetable("Plain Saw");
+        select(&mut a, "filter.type");
+        code(&mut a, KeyCode::Enter);
+        press(&mut a, "Phaser 48 -");
+        code(&mut a, KeyCode::Enter);
+        let r = a.focused().unwrap();
+        assert_eq!(a.def(r).show(a.get(r)), "Phaser 48 -");
+        // Also by a click, and changed by a drag.
+        let c = middle(&a, |h| matches!(h, Hit::Param(p, ..) if *p == r));
+        pull(&mut a, L, KeyModifiers::NONE, &[c, (c.0 - 3, c.1)]);
+        assert!(a.get(r) < 50.0 && matches!(a.modal, Modal::None));
+        pull(&mut a, L, KeyModifiers::NONE, &[c]);
+        assert!(matches!(a.modal, Modal::List { .. }));
     }
 }

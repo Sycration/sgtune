@@ -53,6 +53,16 @@ for (i, (l, r)) in l[at..at + n].iter_mut().zip(&mut r[at..at + n]).enumerate() 
 }
 ```
 
+The control signal can be filtered before its level is measured, with `Low Cut` and `High Cut`, as in
+the compressor and the limiter. `fx::detector` has the parameters, which are placed at the end of
+the table, and the filter. The graph is `graphs::detector::GRAPH`:
+
+```rust
+self.detector.set(v[6], v[7]);
+// for each frame:
+let level = self.detector.level(ctx.key(at + i, (*l, *r)));
+```
+
 The rest is done by the app: the button in the device chain, the column in the routing pane, the
 order of processing and the song file. The use of the key has to match `keyed`, which is tested.
 
@@ -161,11 +171,14 @@ pub enum FxKind { /* ... */ Tremolo }
 
 impl FxKind {
     pub const ALL: [FxKind; 8] = [/* ... */ FxKind::Tremolo];
+    pub const GROUPS: &[(&str, &[FxKind])] = &[/* ... */ ("Modulation", &[/* ... */ FxKind::Tremolo])];
     pub fn info(self) -> &'static FxInfo {
         match self { /* ... */ FxKind::Tremolo => &tremolo::INFO }
     }
 }
 ```
+
+`GROUPS` is the order of the menus, by function. Every device has to be in one group, which is tested.
 
 Parameter tables, curves, ids and presets are described in
 [Writing an instrument](INSTRUMENTS.md#2-write-the-file). Names follow the same rule: they state

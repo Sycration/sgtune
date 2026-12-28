@@ -5,7 +5,11 @@
 //! second one is the limiter. Its attack is instantaneous, so no lookahead and therefore no
 //! latency is needed, and the gain is held for 5 ms before the release, which keeps the distortion
 //! of low notes small.
+//!
+//! The filter of [`detector`] is applied to the key, or without one to the signal that is measured
+//! by the limiter. In the second case, the ceiling can be exceeded by what is filtered out.
 
+use super::detector::{self, Detector};
 use super::{Control, Ctx, Effect, FxInfo};
 use crate::dsp::db;
 use crate::live::Report;
@@ -18,6 +22,8 @@ const PARAMS: Defs = &[
     p("Sidechain", "Threshold", -48.0, 0.0, -18.0, Lin, Unit::Db),
     secs("Sidechain", "Attack", 0.0002, 0.05, 0.001),
     secs("Sidechain", "Release", 0.01, 1.0, 0.12),
+    detector::PARAMS[0],
+    detector::PARAMS[1],
 ];
 
 pub static INFO: FxInfo = FxInfo {
@@ -30,12 +36,14 @@ pub static INFO: FxInfo = FxInfo {
         ("Louder", &[("limiter.gain", 6.0), ("limiter.ceiling", -1.0), ("limiter.release", 0.12)]),
         ("Flattened", &[("limiter.gain", 12.0), ("limiter.ceiling", -6.0), ("limiter.release", 0.03)]),
         ("Sidechain Duck", &[("sidechain.threshold", -30.0), ("sidechain.release", 0.18)]),
+        ("Kick Duck", &[("sidechain.threshold", -30.0), ("sidechain.release", 0.18), ("detector.high_cut", 120.0)]),
     ],
     graphs: crate::graphs::peak_limiter::GRAPHS,
     make: |sr| {
         Box::new(PeakLimiter {
             sr,
             ctl: Control::new(PARAMS),
+            detector: Detector::new(sr),
             own: Follower::default(),
             key: Follower::default(),
             duck: 1.0,
@@ -73,6 +81,7 @@ impl Follower {
 struct PeakLimiter {
     sr: f32,
     ctl: Control,
+    detector: Detector,
     own: Follower,
     key: Follower,
     /// The gain of the key input, with its attack.
@@ -93,13 +102,15 @@ impl Effect for PeakLimiter {
             let coef = |t: f32| 1.0 - (-1.0 / (t * self.sr)).exp();
             let (gain, ceiling, release) = (db(v[0]), db(v[1]), coef(v[2]));
             let (threshold, key_attack, key_release) = (db(v[3]), coef(v[4]), coef(v[5]));
+            self.detector.set(v[6], v[7]);
             for (i, (l, r)) in l[at..at + n].iter_mut().zip(&mut r[at..at + n]).enumerate() {
+                let level = self.detector.level(ctx.key(at + i, (*l, *r)));
                 // Without a key, the first gain returns to 1.
-                let key = if ctx.side.is_some() { ctx.key(at + i, (0.0, 0.0)) } else { (0.0, 0.0) };
-                let want = self.key.run(key.0.abs().max(key.1.abs()), threshold, hold, key_release);
+                let (key, own) = if ctx.side.is_some() { (level, l.abs().max(r.abs())) } else { (0.0, level) };
+                let want = self.key.run(key, threshold, hold, key_release);
                 self.duck = if want < self.duck { self.duck + (want - self.duck) * key_attack } else { want };
                 let g = gain * self.duck;
-                let g = g * self.own.run(l.abs().max(r.abs()) * g, ceiling, hold, release);
+                let g = g * self.own.run(own * g, ceiling, hold, release);
                 *l *= g;
                 *r *= g;
             }
@@ -111,11 +122,13 @@ impl Effect for PeakLimiter {
         self.own = Follower::default();
         self.key = Follower::default();
         self.duck = 1.0;
+        self.detector.reset();
     }
 
-    // The reduction by both inputs.
+    // The reduction by both inputs, and the level of the detector in dB.
     fn live(&self, out: &mut Report) {
         out[0] = -20.0 * (self.own.gain * self.duck).max(1e-6).log10();
+        out[1] = self.detector.shown();
     }
 }
 
@@ -143,6 +156,24 @@ mod tests {
             let top = l.iter().chain(&r).fold(0.0f32, |a, b| a.max(b.abs()));
             assert!(top <= db(ceiling) * 1.0001 && top > db(ceiling) * 0.99, "{top}");
         }
+    }
+
+    #[test]
+    fn the_key_or_the_own_signal_is_filtered() {
+        let tone = |hz: f32| (0..48000).map(|i| sin1((i as f32 * hz / 48000.0).fract())).collect::<Vec<f32>>();
+        let run = |own: &[f32], key: Option<&[f32]>| {
+            let s = Slot::new(1, FxKind::PeakLimiter, 0).with("limiter.ceiling", -12.0).with("sidechain.threshold", -20.0);
+            let mut e = s.with("detector.low_cut", 1000.0).build(48000.0);
+            let (mut l, mut r) = (own.to_vec(), own.to_vec());
+            e.process(&mut l, &mut r, &Ctx { side: key.map(|k| (k, k)), ..Ctx::new(120.0) });
+            l[24000..].iter().fold(0.0f32, |a, x| a.max(x.abs()))
+        };
+        let (low, high) = (tone(50.0), tone(6000.0));
+        // Without a key, low tones are passed on and high ones are limited.
+        assert!(run(&low, None) > 0.95 && run(&high, None) < db(-11.5));
+        // With a key, the ceiling is kept in any case, and only the high key has an effect.
+        assert!((run(&low, Some(&low)) - db(-12.0)).abs() < 1e-3);
+        assert!(run(&low, Some(&high)) < db(-19.0));
     }
 
     #[test]
